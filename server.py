@@ -4257,13 +4257,18 @@ async def reset_password(data: ResetPasswordRequest):
 
 @api_router.get("/auth/me")
 async def get_me(current_user: dict = Depends(get_current_user)):
-    me = {k: v for k, v in current_user.items() if k != 'password'}
+    # Never send secrets to the browser (the TOTP secret used to ride along with the profile).
+    me = {k: v for k, v in current_user.items() if k not in ('password', 'two_factor_secret', 'two_factor_secret_temp')}
     if me.get("role") in (UserRole.CREATOR, UserRole.BUSINESS):
         me.update(await review_summary(db, me))
     # Back-compat: older creators had their signup portfolio stored only under
     # `profile.portfolio`; surface it at the top level the Portfolio page reads.
     if me.get("role") == UserRole.CREATOR:
         me["portfolio"] = creator_portfolio(me)
+        # Onboarding saves the photo as profile.profile_picture; the dashboard / app header read the
+        # top-level field. Surface one value so every screen shows the same photo.
+        pr = me.get("profile") or {}
+        me["profile_photo"] = first_non_empty(me.get("profile_photo"), me.get("profile_picture"), pr.get("profile_photo"), pr.get("profile_picture")) or me.get("profile_photo")
     # True once the user has accepted the CURRENT agreement version — both the web
     # and the app read this to decide whether to show the one-time consent gate, so
     # accepting on one surface satisfies the other.
@@ -5661,8 +5666,11 @@ async def sync_brand_logo(current_user: dict, logo_url: str, now: Optional[str] 
 # Business Settings Routes
 @api_router.get("/business/settings/profile")
 async def get_business_settings_profile(current_user: dict = Depends(get_current_business_user)):
-    settings = await db.business_settings.find_one({"business_id": _brand_ws_id(current_user)}, {"_id": 0})
-    profile = business_profile_defaults(current_user, (settings or {}).get("profile"))
+    ws_id = _brand_ws_id(current_user)
+    settings = await db.business_settings.find_one({"business_id": ws_id}, {"_id": 0})
+    # Team members see the WORKSPACE's brand (owner's account), not their own name/email.
+    owner = current_user if ws_id == current_user["id"] else (await db.users.find_one({"id": ws_id}, {"_id": 0}) or current_user)
+    profile = business_profile_defaults(owner, (settings or {}).get("profile"))
     # Heals a logo uploaded before it was copied to the places creators read: opening the
     # settings page is enough to publish it.
     logo = (profile.get("logo_url") or "").strip()
@@ -5694,7 +5702,7 @@ async def update_business_settings_profile(
         upsert=True
     )
     await db.users.update_one(
-        {"id": current_user["id"]},
+        {"id": _brand_ws_id(current_user)},  # the workspace owner's account, also when a team member saves
         {"$set": {
             "profile.business_name": profile_data["brand_name"],
             "profile.logo": profile_data.get("logo_url", ""),
@@ -6862,7 +6870,7 @@ async def setup_2fa(current_user: dict = Depends(get_current_user)):
     user_email = current_user.get('email', current_user.get('id'))
     totp_uri = pyotp.totp.TOTP(secret).provisioning_uri(
         name=user_email,
-        issuer_name="UGC Platform"
+        issuer_name="UGCad.io"
     )
     
     # Generate QR code
