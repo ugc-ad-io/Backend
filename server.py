@@ -5882,6 +5882,11 @@ async def invite_business_settings_team_member(
     other_ws = await db.users.find_one({"email": email, "team_of": {"$nin": [None, ""]}}, {"_id": 0})
     if other_ws and other_ws.get("team_of") != owner_id:
         raise HTTPException(status_code=409, detail="That email already belongs to another brand workspace.")
+    # Same rule the accept step enforces: an existing creator (non-brand) account can't become a team
+    # member. Say so NOW, to the brand, instead of after the invitee has typed a password.
+    account = await db.users.find_one({"email": email}, {"_id": 0, "role": 1, "team_of": 1})
+    if account and not account.get("team_of") and account.get("role") != UserRole.BUSINESS:
+        raise HTTPException(status_code=409, detail="This email already has a UGCad account (not a brand account). Invite a different email.")
 
     # Seat check (owner + members).
     payload = await _team_payload(owner_id)
