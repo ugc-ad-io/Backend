@@ -3,7 +3,7 @@ Gigs Management Module for UGCad Platform.
 Handles creation, listing, and approval of gigs by creators and admins.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field, validator
@@ -146,7 +146,7 @@ class GigRejectionResponse(BaseModel):
 # AUTHENTICATION HELPERS
 # ============================================================================
 
-async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
+async def get_current_user(request: Request, credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
     """Verify JWT token and return user data"""
     try:
         payload = jwt.decode(credentials.credentials, JWT_SECRET, algorithms=[JWT_ALGORITHM])
@@ -157,6 +157,14 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
         user = await db.users.find_one({"id": user_id}, {"_id": 0})
         if not user:
             raise HTTPException(status_code=401, detail="User not found")
+        if user.get("banned"):
+            raise HTTPException(status_code=403, detail="Account banned")
+        if user.get("role") == "creator" and user.get("suspended"):
+            until = user.get("suspended_until")
+            if until and datetime.now(timezone.utc).isoformat() >= until:
+                await db.users.update_one({"id": user_id}, {"$set": {"suspended": False, "status": "active", "suspended_until": None}})
+            elif request.method not in ("GET", "HEAD", "OPTIONS"):
+                raise HTTPException(status_code=403, detail="Account suspended: actions are disabled.")
         return user
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token expired")

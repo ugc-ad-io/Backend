@@ -172,8 +172,8 @@ export default function WithdrawalPage() {
       return;
     }
 
-    if (parseFloat(amount) < 10) {
-      toast.error('Minimum withdrawal amount is ₹10');
+    if (!Number.isFinite(Number(amount)) || Number(amount) <= 0) {
+      toast.error('Enter an amount greater than zero');
       return;
     }
 

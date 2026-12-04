@@ -983,8 +983,12 @@ async def get_current_user(request: Request, credentials: HTTPAuthorizationCrede
     # without this check an already-logged-in banned user could keep using the app on
     # their existing token for up to a week. Enforce the ban on every authenticated
     # request so a 4th chat strike (or an admin ban) takes effect right away.
-    if user.get("banned"):
+    if user.get("banned") and not (user.get("role") == UserRole.CREATOR and request.url.path.rstrip("/") == "/api/auth/me"):
         raise HTTPException(status_code=403, detail=f"Account banned: {user.get('banned_reason') or user.get('ban_reason') or 'Account suspended'}")
+    if user.get("role") == UserRole.CREATOR and user.get("suspended"):
+        await enforce_suspension(user, allow_restricted=True)
+        if user.get("suspended") and request.method not in ("GET", "HEAD", "OPTIONS"):
+            raise HTTPException(status_code=403, detail="Account suspended: actions are disabled. Contact support@ugcad.io.")
     delegated_admin_id = payload.get("delegated_admin_id")
     if delegated_admin_id:
         admin = await db.users.find_one({"id": delegated_admin_id}, {"_id": 0})
@@ -1860,7 +1864,7 @@ async def notify_event(user_id: str, event: str, ctx: Optional[dict] = None, **k
     await notify_user(user_id, title, message, email=kw.pop("email", send_mail), email_subject=subject, email_html=email_html, **kw)
 
 
-async def enforce_suspension(user: dict):
+async def enforce_suspension(user: dict, allow_restricted: bool = False):
     """Block login for a suspended account, or auto-lift the suspension once its
     window has passed. ISO-8601 UTC timestamps compare correctly as strings."""
     if not user or not user.get("suspended"):
@@ -1869,6 +1873,9 @@ async def enforce_suspension(user: dict):
     if until and now_iso() >= until:
         q = {"id": user["id"]} if user.get("id") else {"email": user.get("email")}
         await db.users.update_one(q, {"$set": {"suspended": False, "status": "active", "suspended_until": None}})
+        user.update({"suspended": False, "status": "active", "suspended_until": None})
+        return
+    if allow_restricted:
         return
     when = f" until {str(until)[:10]}" if until else ""
     raise HTTPException(status_code=403, detail=f"Account suspended{when}. Reason: {user.get('suspended_reason') or 'policy violation'}")
@@ -2054,7 +2061,7 @@ async def log_chat_violation(current_user: dict, recipient_id: Optional[str], or
     }
     await db.chat_strikes.insert_one(strike_doc)
 
-    user_updates = {"warning_count": strike_number, "last_warning_at": created_at}
+    user_updates = {"warning_count": strike_number, "last_warning_at": created_at, "latest_warning": contact_info_block_message(strike_doc)}
     if severity == "paused":
         paused_until = (datetime.now(timezone.utc) + timedelta(seconds=CHAT_PAUSE_SECONDS)).isoformat()
         await db.chat_pauses.insert_one({
@@ -2072,7 +2079,10 @@ async def log_chat_violation(current_user: dict, recipient_id: Optional[str], or
         user_updates["action_cards_only_until"] = (datetime.now(timezone.utc) + timedelta(days=ACTION_CARDS_ONLY_DAYS)).isoformat()
         await notify_admins("Action Cards only mode enabled", f"{current_user.get('nickname', current_user['id'])} reached a third chat contact-info strike.")
     elif severity == "suspended":
-        user_updates.update({"banned": True, "banned_reason": "Chat contact-info policy violations pending admin review"})
+        if current_user.get("role") == UserRole.CREATOR:
+            user_updates.update({"suspended": True, "status": "suspended", "suspended_reason": "Chat contact-info policy violations pending admin review", "suspended_until": None})
+        else:
+            user_updates.update({"banned": True, "banned_reason": "Chat contact-info policy violations pending admin review"})
         await notify_admins("Account suspended for review", f"{current_user.get('nickname', current_user['id'])} reached repeated or flagrant chat contact-info violations.")
 
     await db.users.update_one({"id": current_user["id"]}, {"$set": user_updates})
@@ -2094,6 +2104,7 @@ async def log_chat_violation(current_user: dict, recipient_id: Optional[str], or
         link="/chat",
         ntype="warning",
         category="policy",
+        email=True, critical=True,
     )
 
     return {"violation": violation_doc, "strike": strike_doc}
@@ -3845,12 +3856,12 @@ async def login(data: LoginRequest, totp_token: Optional[str] = None):
         raise HTTPException(status_code=401, detail="Invalid credentials")
     
     # Check if user is banned
-    if user.get('banned', False):
+    if user.get('banned', False) and user.get('role') != UserRole.CREATOR:
         ban_reason = user.get('ban_reason', 'Account suspended')
         raise HTTPException(status_code=403, detail=f"Account banned: {ban_reason}")
 
     # Block a suspended account (auto-lifts once the suspension window passes).
-    await enforce_suspension(user)
+    await enforce_suspension(user, allow_restricted=user.get('role') == UserRole.CREATOR)
 
     # Self-deactivation (/profile/deactivate) hides the account until the user
     # logs back in, per that endpoint's contract.
@@ -3879,6 +3890,8 @@ async def login(data: LoginRequest, totp_token: Optional[str] = None):
         "admin_scope": user.get('admin_scope', 'all'),
         "assigned_categories": user.get('assigned_categories', []),
         "profile_completed": user.get('profile_completed', False),
+        "banned": bool(user.get('banned')), "ban_reason": user.get('ban_reason'),
+        "suspended": bool(user.get('suspended')), "suspended_reason": user.get('suspended_reason'),
         "approval_status": user.get('approval_status', ApprovalStatus.PENDING),
         # The admin's "we need more info" message + checklist. Without it the
         # more-info screen renders an empty box right after login (it only filled in
@@ -3944,7 +3957,7 @@ async def google_auth(data: GoogleAuthRequest, totp_token: Optional[str] = None)
             "id": user_id,
             "email": email,
             "role": role,
-            "nickname": info.get("name") or nickname,
+            "nickname": (info.get("given_name") or (info.get("name") or "").split(" ")[0]) or nickname,
             "full_name": info.get("name", ""),
             "profile_photo": info.get("picture"),
             "google_id": info.get("sub"),
@@ -3966,9 +3979,9 @@ async def google_auth(data: GoogleAuthRequest, totp_token: Optional[str] = None)
         await send_welcome_notification(user_id, role)
     else:
         # Block banned accounts, mirroring /auth/login.
-        if user.get("banned", False):
+        if user.get("banned", False) and user.get("role") != UserRole.CREATOR:
             raise HTTPException(status_code=403, detail=f"Account banned: {user.get('ban_reason', 'Account suspended')}")
-        await enforce_suspension(user)
+        await enforce_suspension(user, allow_restricted=user.get('role') == UserRole.CREATOR)
         # Google proves who the user is, not that they hold the second factor.
         # The client retries with the same credential plus ?totp_token=.
         challenge = two_factor_gate(user, totp_token)
@@ -4012,6 +4025,8 @@ async def google_auth(data: GoogleAuthRequest, totp_token: Optional[str] = None)
         "admin_scope": user.get("admin_scope", "all"),
         "assigned_categories": user.get("assigned_categories", []),
         "profile_completed": user.get("profile_completed", False),
+        "banned": bool(user.get("banned")), "ban_reason": user.get("ban_reason"),
+        "suspended": bool(user.get("suspended")), "suspended_reason": user.get("suspended_reason"),
         "approval_status": user.get("approval_status", ApprovalStatus.PENDING),
         # Same as /auth/login — the more-info gate needs the admin's request, and the
         # setup forms prefill from profile.
@@ -4019,6 +4034,7 @@ async def google_auth(data: GoogleAuthRequest, totp_token: Optional[str] = None)
         "approval_reason": user.get("approval_reason", ""),
         "profile": user.get("profile", {}),
         "profile_photo": user.get("profile_photo"),
+        "auth_provider": user.get("auth_provider"),
         # Team context so the client can gate owner-only UI immediately after login.
         "team_of": user.get("team_of"),
         "team_role": user.get("team_role", "owner"),
@@ -4042,6 +4058,8 @@ def _auth_response(user: dict) -> dict:
         "admin_scope": user.get("admin_scope", "all"),
         "assigned_categories": user.get("assigned_categories", []),
         "profile_completed": user.get("profile_completed", False),
+        "banned": bool(user.get("banned")), "ban_reason": user.get("ban_reason"),
+        "suspended": bool(user.get("suspended")), "suspended_reason": user.get("suspended_reason"),
         "approval_status": user.get("approval_status", ApprovalStatus.PENDING),
         # Keep in step with /auth/login — the more-info gate reads review.* to tell
         # the user what the admin actually asked for, and the setup forms prefill
@@ -4050,6 +4068,7 @@ def _auth_response(user: dict) -> dict:
         "approval_reason": user.get("approval_reason", ""),
         "profile": user.get("profile", {}),
         "profile_photo": user.get("profile_photo"),
+        "auth_provider": user.get("auth_provider"),
         # Team context so the client can gate owner-only UI immediately after login.
         "team_of": user.get("team_of"),
         "team_role": user.get("team_role", "owner"),
@@ -4119,7 +4138,7 @@ async def apple_auth(data: AppleAuthRequest, totp_token: Optional[str] = None):
             "id": user_id,
             "email": email,
             "role": role,
-            "nickname": display_name or nickname,
+            "nickname": (display_name.split()[0] if display_name else nickname),
             "full_name": display_name,
             "apple_id": apple_sub,
             "auth_provider": "apple",
@@ -4143,9 +4162,9 @@ async def apple_auth(data: AppleAuthRequest, totp_token: Optional[str] = None):
         await send_welcome_notification(user_id, role)
     else:
         # Same gates /auth/login and /auth/google apply.
-        if user.get("banned", False):
+        if user.get("banned", False) and user.get("role") != UserRole.CREATOR:
             raise HTTPException(status_code=403, detail=f"Account banned: {user.get('ban_reason', 'Account suspended')}")
-        await enforce_suspension(user)
+        await enforce_suspension(user, allow_restricted=user.get('role') == UserRole.CREATOR)
         challenge = two_factor_gate(user, totp_token)
         if challenge:
             return challenge
@@ -4268,7 +4287,7 @@ async def get_me(current_user: dict = Depends(get_current_user)):
         # Onboarding saves the photo as profile.profile_picture; the dashboard / app header read the
         # top-level field. Surface one value so every screen shows the same photo.
         pr = me.get("profile") or {}
-        me["profile_photo"] = first_non_empty(me.get("profile_photo"), me.get("profile_picture"), pr.get("profile_photo"), pr.get("profile_picture")) or me.get("profile_photo")
+        me["profile_photo"] = first_non_empty(pr.get("profile_picture"), pr.get("profile_photo"), me.get("profile_photo"), me.get("profile_picture")) or me.get("profile_photo")
     # True once the user has accepted the CURRENT agreement version — both the web
     # and the app read this to decide whether to show the one-time consent gate, so
     # accepting on one surface satisfies the other.
@@ -4488,7 +4507,7 @@ def creator_directory_public_view(creator: dict, deliverables_completed: int) ->
         "ugcad_approved": bool(creator.get("ugcad_approved")),
         "name": display_name,
         "nickname": creator.get("nickname") or "",
-        "profile_photo": first_non_empty(creator.get("profile_photo"), creator.get("profile_picture"), profile.get("profile_photo"), profile.get("profile_picture")),
+        "profile_photo": first_non_empty(profile.get("profile_picture"), profile.get("profile_photo"), creator.get("profile_photo"), creator.get("profile_picture")),
         "primary_category": primary_category or "",
         "categories": creator_categories(creator, primary_category),
         "languages": compact_list(creator.get("languages"), profile.get("languages"), creator.get("content_languages"), profile.get("content_languages")),
@@ -6283,6 +6302,9 @@ async def update_creator_profile(data: CreatorProfileUpdate, current_user: dict 
 
     profile_data = data.dict()
     username = cf.normalize_handle(profile_data.pop("username", None))
+    instagram = str((profile_data.get("social_links") or {}).get("instagram") or "").strip()
+    if instagram and not re.fullmatch(r"(?:https?://)?(?:www\.)?instagram\.com/[a-z0-9._]+/?(?:[?#][^\s]*)?", instagram, re.IGNORECASE):
+        raise HTTPException(status_code=400, detail="Enter a valid Instagram profile URL, not a username.")
 
     # Optional portfolio enforcement: if the submit carries samples, they must
     # satisfy the 3-5 + metadata rules (PRD 2.7).
@@ -6299,6 +6321,8 @@ async def update_creator_profile(data: CreatorProfileUpdate, current_user: dict 
         "profile_completed": True,
         "updated_at": now_str,
     }
+    if profile_data.get("profile_picture"):
+        update_fields["profile_photo"] = profile_data["profile_picture"]
 
     # The creator's real NAME becomes their display name — this is what replaces
     # the auto-generated "@FierceDragon774" handle everywhere the UI shows them.
@@ -6473,6 +6497,7 @@ async def upload_profile_photo(file: UploadFile = File(...), current_user: dict 
             {"id": current_user['id']},
             {"$set": {
                 "profile_photo": photo_url,
+                "profile.profile_picture": photo_url,
                 "updated_at": datetime.now(timezone.utc).isoformat()
             }}
         )
@@ -6682,6 +6707,8 @@ async def submit_kyc(data: Dict[str, Any] = Body(...), current_user: dict = Depe
     gender = str(data.get("gender") or "").strip().lower()
     if not name:
         raise HTTPException(status_code=400, detail="Enter your full legal name.")
+    if any(char.isdigit() for char in name):
+        raise HTTPException(status_code=400, detail="Your full legal name cannot contain numbers.")
     if not PAN_RE.match(pan):
         raise HTTPException(status_code=400, detail="PAN must look like ABCDE1234F.")
     # Aadhaar is optional per spec; if given it must be valid.
@@ -9887,16 +9914,20 @@ async def moderate_chat_message(data: MessageModerationAction, current_user: dic
     else:  # escalate
         escalation = data.escalation if data.escalation in ["warn", "suspend"] else "warn"
         if escalation == "suspend":
+            sender = await db.users.find_one({"id": sender_id}, {"_id": 0, "role": 1}) or {}
+            restriction = {"suspended": True, "status": "suspended", "suspended_reason": "Suspended by admin from chat oversight", "suspended_until": None} if sender.get("role") == UserRole.CREATOR else {"banned": True, "banned_reason": "Suspended by admin from chat oversight", "banned_at": reviewed_at}
             await db.users.update_one(
                 {"id": sender_id},
-                {"$set": {"banned": True, "banned_reason": "Suspended by admin from chat oversight", "banned_at": reviewed_at}}
+                {"$set": restriction}
             )
             if sender_id:
-                await notify_user(sender_id, "Account suspended", "Your account has been suspended following a chat policy review. Contact support if you believe this is a mistake.", ntype="error")
+                await notify_user(sender_id, "Account suspended", "Your account has been suspended following a chat policy review. Contact support if you believe this is a mistake.", ntype="error", email=True, critical=True, category="policy")
             result_message = "User suspended."
         else:
             if sender_id:
-                await notify_user(sender_id, "Warning issued", "An admin issued a warning regarding your recent chat activity. Continued violations may lead to suspension.", ntype="warning")
+                warning = "An admin issued a warning regarding your recent chat activity. Continued violations may lead to suspension."
+                await db.users.update_one({"id": sender_id}, {"$set": {"latest_warning": warning}})
+                await notify_user(sender_id, "Warning issued", warning, ntype="warning", email=True, critical=True, category="policy")
             result_message = "Warning issued to user."
         await db.messages.update_one(
             {"timestamp": data.timestamp, "sender_id": sender_id, "recipient_id": recipient_id},
@@ -13854,7 +13885,7 @@ async def create_payout_receipt(creator_id: str, receipt_type: str, gross_amount
     return {k: v for k, v in receipt.items() if k != "_id"}
 
 
-MIN_WITHDRAWAL_AMOUNT = 2500  # INR — minimum a creator can withdraw at once
+MIN_WITHDRAWAL_AMOUNT = 0  # No minimum; requests must still be greater than zero.
 
 @api_router.post("/withdrawal/request")
 async def request_withdrawal(data: WithdrawalRequest, current_user: dict = Depends(get_current_user)):
@@ -13869,11 +13900,9 @@ async def request_withdrawal(data: WithdrawalRequest, current_user: dict = Depen
     if kyc_status_of(current_user) != "verified":
         raise HTTPException(status_code=403, detail="Complete KYC verification before withdrawing earnings")
 
-    # Amount must be a positive number at or above the minimum.
+    # Amount must be positive.
     if data.amount is None or data.amount <= 0:
         raise HTTPException(status_code=400, detail="Withdrawal amount must be greater than zero")
-    if data.amount < MIN_WITHDRAWAL_AMOUNT:
-        raise HTTPException(status_code=400, detail=f"Minimum withdrawal amount is INR {MIN_WITHDRAWAL_AMOUNT:,}")
 
     # Payout account details must actually be filled in (an empty {} is not enough).
     details = data.account_details or {}
@@ -14844,6 +14873,8 @@ async def ban_user(data: UserBanRequest, current_user: dict = Depends(require_ca
     )
 
     action = "banned" if data.banned else "unbanned"
+    if data.banned:
+        await notify_user(data.user_id, "Account banned", f"Your account has been banned. Reason: {update_data['ban_reason']}. Contact support@ugcad.io for help.", ntype="warning", email=True, critical=True, category="policy")
     await log_admin_action(current_user, f"user.{action}", target_type="user", target_id=data.user_id,
                            before={"banned": bool(user.get("banned"))}, after={"banned": data.banned},
                            reason=data.ban_reason)
@@ -14869,8 +14900,8 @@ async def admin_warn_user(data: Dict[str, Any] = Body(...), current_user: dict =
     await _admin_target(user_id, current_user)
     if not message:
         raise HTTPException(status_code=400, detail="Warning message is required")
-    await db.users.update_one({"id": user_id}, {"$inc": {"warnings": 1}, "$set": {"updated_at": now_iso()}})
-    await notify_user(user_id, "Warning issued", message, ntype="warning")
+    await db.users.update_one({"id": user_id}, {"$inc": {"warnings": 1}, "$set": {"latest_warning": message, "updated_at": now_iso()}})
+    await notify_user(user_id, "Warning issued", message, ntype="warning", email=True, critical=True, category="policy")
     await log_admin_action(current_user, "user.warned", target_type="user", target_id=user_id, reason=message)
     return {"message": "Warning sent"}
 
@@ -14885,7 +14916,7 @@ async def admin_suspend_user(data: Dict[str, Any] = Body(...), current_user: dic
         "suspended": True, "status": "suspended", "suspended_reason": reason, "suspended_until": until,
         "suspended_by": current_user['id'], "updated_at": now_iso()}})
     span = f" for {duration_days} day(s)" if duration_days else ""
-    await notify_user(user_id, "Account suspended", f"Your account has been suspended{span}. Reason: {reason or 'policy violation'}", ntype="warning")
+    await notify_user(user_id, "Account suspended", f"Your account has been suspended{span}. Reason: {reason or 'policy violation'}", ntype="warning", email=True, critical=True, category="policy")
     await log_admin_action(current_user, "user.suspended", target_type="user", target_id=user_id, reason=reason, after={"duration_days": duration_days})
     return {"message": "User suspended"}
 

@@ -20,6 +20,51 @@ async def _user(db, password="old-password-1"):
 
 
 @pytest.mark.asyncio
+async def test_restricted_creator_can_read_account_state_but_cannot_write(isolated):
+    from starlette.requests import Request
+    from fastapi.security import HTTPAuthorizationCredentials
+    user = {"id": "restricted", "role": "creator", "suspended": True}
+    await isolated.users.insert_one(dict(user))
+    credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=server.create_token("restricted", "r@example.com", "creator"))
+    request = lambda method, path: Request({"type": "http", "method": method, "path": path, "headers": []})
+    assert (await server.get_current_user(request("GET", "/api/auth/me"), credentials))["suspended"] is True
+    with pytest.raises(HTTPException) as denied:
+        await server.get_current_user(request("POST", "/api/withdrawal/request"), credentials)
+    assert denied.value.status_code == 403
+    await isolated.users.update_one({"id": "restricted"}, {"$set": {"banned": True}})
+    assert (await server.get_current_user(request("GET", "/api/auth/me"), credentials))["banned"] is True
+    with pytest.raises(HTTPException):
+        await server.get_current_user(request("GET", "/api/campaigns"), credentials)
+
+
+@pytest.mark.asyncio
+async def test_creator_onboarding_rejects_instagram_handles_and_numeric_kyc_names(isolated):
+    creator = {"id": "creator", "role": "creator"}
+    with pytest.raises(HTTPException, match="Instagram profile URL"):
+        await server.update_creator_profile(server.CreatorProfileUpdate(social_links={"instagram": "@someone"}), creator)
+    with pytest.raises(HTTPException, match="cannot contain numbers"):
+        await server.submit_kyc({"full_legal_name": "Test123"}, creator)
+
+
+@pytest.mark.asyncio
+async def test_admin_warning_suspension_and_ban_request_email(isolated, monkeypatch):
+    sent = []
+    async def notify(*args, **kwargs):
+        sent.append((args, kwargs))
+    async def log(*args, **kwargs):
+        return None
+    monkeypatch.setattr(server, "notify_user", notify)
+    monkeypatch.setattr(server, "log_admin_action", log)
+    await isolated.users.insert_one({"id": "creator", "role": "creator"})
+    admin = {"id": "admin", "role": "admin", "admin_scope": "all"}
+    await server.admin_warn_user({"user_id": "creator", "message": "Please follow the rules."}, admin)
+    await server.admin_suspend_user({"user_id": "creator", "reason": "Review"}, admin)
+    await server.ban_user(server.UserBanRequest(user_id="creator", banned=True, ban_reason="Policy"), admin)
+    assert [entry[0][1] for entry in sent] == ["Warning issued", "Account suspended", "Account banned"]
+    assert all(entry[1].get("email") and entry[1].get("critical") for entry in sent)
+
+
+@pytest.mark.asyncio
 async def test_change_password_accepts_a_json_body(isolated):
     user = await _user(isolated)
     body = server.ChangePasswordBody(old_password="old-password-1", new_password="new-password-2")
