@@ -13,23 +13,24 @@ def database(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_only_matching_approved_creators_are_queued_once_and_emailed(database, monkeypatch):
+async def test_matching_creators_are_queued_once_regardless_of_approval(database, monkeypatch):
     campaign = {"id": "c1", "title": "Summer beauty", "status": "active", "product_category": "Beauty"}
     await database.campaigns.insert_one(dict(campaign))
     await database.users.insert_many([
         {"id": "match", "role": "creator", "email": "match@example.com", "approval_status": "approved", "profile_completed": True, "profile": {"content_categories": ["fashion", "BEAUTY"]}},
         {"id": "other", "role": "creator", "email": "other@example.com", "approval_status": "approved", "profile_completed": True, "profile": {"content_categories": ["travel"]}},
-        {"id": "pending", "role": "creator", "email": "pending@example.com", "approval_status": "pending", "profile_completed": True, "profile": {"content_categories": ["beauty"]}},
+        {"id": "pending", "role": "creator", "email": "pending@example.com", "approval_status": "pending", "profile_completed": False, "profile": {"content_categories": ["beauty"]}},
     ])
     sent = []
     async def send(to, subject, body, text):
         sent.append((to, subject, text))
         return {"id": "mail"}
     monkeypatch.setattr(server, "send_email", send)
-    assert await server.queue_campaign_niche_emails(campaign) == 1
+    assert await server.queue_campaign_niche_emails(campaign) == 2
     assert await server.queue_campaign_niche_emails(campaign) == 0
-    assert await server.process_campaign_niche_emails() == 1
-    assert sent == [("match@example.com", "New campaign in your category", "A new campaign, 'Summer beauty', matches your creator category. Open UGCad to view the brief.")]
+    assert await server.process_campaign_niche_emails() == 2
+    assert {item[0] for item in sent} == {"match@example.com", "pending@example.com"}
+    assert all("view the brief and place your bid" in item[2] for item in sent)
     assert await server.process_campaign_niche_emails() == 0
 
 

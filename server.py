@@ -4573,8 +4573,7 @@ async def queue_campaign_niche_emails(campaign: dict) -> int:
     if not campaign_id:
         return 0
     queued = 0
-    creators = db.users.find({"role": UserRole.CREATOR, "approval_status": ApprovalStatus.APPROVED,
-                              "profile_completed": True, "active": {"$ne": False},
+    creators = db.users.find({"role": UserRole.CREATOR, "active": {"$ne": False},
                               "banned": {"$ne": True}, "suspended": {"$ne": True}}, {"_id": 0})
     async for creator in creators:
         if not creator.get("id") or not creator.get("email") or not campaign_matches_creator_niche(campaign, creator):
@@ -4609,8 +4608,7 @@ async def process_campaign_niche_emails(limit: int = 100) -> int:
             creator = await db.users.find_one({"id": job["creator_id"]}, {"_id": 0})
             campaign = await db.campaigns.find_one({"id": job["campaign_id"]}, {"_id": 0})
             eligible = (creator and creator.get("role") == UserRole.CREATOR
-                        and creator.get("approval_status") == ApprovalStatus.APPROVED
-                        and creator.get("profile_completed") and creator.get("active") is not False
+                        and creator.get("active") is not False
                         and not creator.get("banned") and not creator.get("suspended")
                         and creator.get("email") and campaign and campaign.get("status") == CampaignStatus.ACTIVE
                         and campaign.get("visibility") != PRIVATE_VISIBILITY
@@ -4619,7 +4617,9 @@ async def process_campaign_niche_emails(limit: int = 100) -> int:
                 await db.campaign_niche_emails.update_one({"_id": job["_id"], "lease_until": lease}, {"$set": {"status": "skipped"}})
                 continue
             title = "New campaign in your category"
-            message = f"A new campaign, '{campaign.get('title') or 'New campaign'}', matches your creator category. Open UGCad to view the brief."
+            message = f"A new campaign, '{campaign.get('title') or 'New campaign'}', matches your creator category. Open UGCad to view the brief and place your bid."
+            if creator.get("approval_status") != ApprovalStatus.APPROVED or not creator.get("profile_completed") or kyc_status_of(creator) != "verified":
+                message += " Your profile must be complete and approved, and KYC verified, before you can bid."
             body = _notification_email_html(html.escape(title), html.escape(message), "/browse-briefs", html.escape(first_name_of(creator, fallback="")))
             result = await send_email(creator["email"], title, body, message)
             if isinstance(result, dict) and (result.get("skipped") or result.get("error")):
