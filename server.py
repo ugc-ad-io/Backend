@@ -4550,6 +4550,99 @@ def creator_categories(creator: dict, primary: Optional[str] = None) -> List[str
             out.append(str(value).strip())
     return out
 
+
+def campaign_matches_creator_niche(campaign: dict, creator: dict) -> bool:
+    """Match explicit campaign categories/niches to the creator's selected categories."""
+    profile = creator.get("profile") or {}
+    def keys(values):
+        return {re.sub(r"[^a-z0-9]+", " ", str(value).casefold()).strip()
+                for value in values if str(value).strip()}
+    campaign_terms = keys(compact_list(campaign.get("category"), campaign.get("product_category"),
+                                       campaign.get("creator_niche_tags")))
+    creator_terms = keys(compact_list(creator_categories(creator), creator.get("primary_category"),
+                                      creator.get("category"), profile.get("primary_category"),
+                                      profile.get("category")))
+    return bool((campaign_terms - {""}) & (creator_terms - {""}))
+
+
+async def queue_campaign_niche_emails(campaign: dict) -> int:
+    """Queue one email per eligible matching creator, only for a live public campaign."""
+    if campaign.get("status") != CampaignStatus.ACTIVE or campaign.get("visibility") == PRIVATE_VISIBILITY:
+        return 0
+    campaign_id = campaign.get("id")
+    if not campaign_id:
+        return 0
+    queued = 0
+    creators = db.users.find({"role": UserRole.CREATOR, "approval_status": ApprovalStatus.APPROVED,
+                              "profile_completed": True, "active": {"$ne": False},
+                              "banned": {"$ne": True}, "suspended": {"$ne": True}}, {"_id": 0})
+    async for creator in creators:
+        if not creator.get("id") or not creator.get("email") or not campaign_matches_creator_niche(campaign, creator):
+            continue
+        result = await db.campaign_niche_emails.update_one(
+            {"_id": f"{campaign_id}:{creator['id']}"},
+            {"$setOnInsert": {"campaign_id": campaign_id, "creator_id": creator["id"],
+                              "status": "pending", "available_at": now_iso(), "created_at": now_iso()}},
+            upsert=True,
+        )
+        queued += bool(result.upserted_id)
+    return queued
+
+
+async def process_campaign_niche_emails(limit: int = 100) -> int:
+    """Deliver queued mail with a lease and retry failures; respect quiet hours and preferences."""
+    if _in_quiet_hours():
+        return 0
+    sent = 0
+    for _ in range(limit):
+        now = datetime.now(timezone.utc)
+        now_s = now.isoformat()
+        lease = (now + timedelta(minutes=5)).isoformat()
+        job = await db.campaign_niche_emails.find_one_and_update(
+            {"$or": [{"status": "pending", "available_at": {"$lte": now_s}},
+                     {"status": "sending", "lease_until": {"$lte": now_s}}]},
+            {"$set": {"status": "sending", "lease_until": lease}},
+        )
+        if not job:
+            break
+        try:
+            creator = await db.users.find_one({"id": job["creator_id"]}, {"_id": 0})
+            campaign = await db.campaigns.find_one({"id": job["campaign_id"]}, {"_id": 0})
+            eligible = (creator and creator.get("role") == UserRole.CREATOR
+                        and creator.get("approval_status") == ApprovalStatus.APPROVED
+                        and creator.get("profile_completed") and creator.get("active") is not False
+                        and not creator.get("banned") and not creator.get("suspended")
+                        and creator.get("email") and campaign and campaign.get("status") == CampaignStatus.ACTIVE
+                        and campaign.get("visibility") != PRIVATE_VISIBILITY
+                        and campaign_matches_creator_niche(campaign, creator))
+            if not eligible or not await _email_category_allowed(creator, "brief_matches"):
+                await db.campaign_niche_emails.update_one({"_id": job["_id"], "lease_until": lease}, {"$set": {"status": "skipped"}})
+                continue
+            title = "New campaign in your category"
+            message = f"A new campaign, '{campaign.get('title') or 'New campaign'}', matches your creator category. Open UGCad to view the brief."
+            body = _notification_email_html(html.escape(title), html.escape(message), "/browse-briefs", html.escape(first_name_of(creator, fallback="")))
+            result = await send_email(creator["email"], title, body, message)
+            if isinstance(result, dict) and (result.get("skipped") or result.get("error")):
+                raise RuntimeError("Email provider did not accept the message")
+            await db.campaign_niche_emails.update_one({"_id": job["_id"], "lease_until": lease}, {"$set": {"status": "sent", "sent_at": now_iso()}})
+            sent += 1
+        except Exception:
+            logger.exception("Could not deliver campaign niche email %s", job.get("_id"))
+            await db.campaign_niche_emails.update_one(
+                {"_id": job["_id"], "lease_until": lease},
+                {"$set": {"status": "pending", "available_at": (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()}, "$inc": {"attempts": 1}},
+            )
+    return sent
+
+
+async def _campaign_niche_email_loop():
+    while True:
+        try:
+            await process_campaign_niche_emails()
+        except Exception:
+            logger.exception("Campaign niche email worker failed")
+        await asyncio.sleep(60)
+
 def creator_matches_directory_filters(creator: dict, category: Optional[str], language: Optional[str], region: Optional[str], style: Optional[str], budget: Optional[str]) -> bool:
     profile = creator.get("profile") or {}
     return (
@@ -14193,6 +14286,8 @@ async def approve_campaign(data: ApprovalAction, current_user: dict = Depends(re
         # "admin approves first, then it goes to the creator".
         if is_private:
             await deliver_private_invitation({**campaign, "status": status})
+        else:
+            await queue_campaign_niche_emails({**campaign, "status": status})
     elif data.action != "approve":
         # Rejected → refund the reserved budget back to the brand wallet.
         await refund_campaign_reservation(data.item_id, reason="campaign_rejected")
@@ -14261,6 +14356,8 @@ async def brand_script_confirmation(campaign_id: str, data: ScriptConfirmationIn
         await auto_assign_campaign_manager(campaign_id)
         if campaign.get("visibility") == PRIVATE_VISIBILITY and campaign.get("selected_creator"):
             await deliver_private_invitation({**campaign, "status": CampaignStatus.ACTIVE})
+        elif campaign.get("visibility") != PRIVATE_VISIBILITY:
+            await queue_campaign_niche_emails({**campaign, "status": CampaignStatus.ACTIVE})
         await notify_admins(
             "Brand confirmed the script",
             f"'{title}' - the brand confirmed UGC.ad's script; the brief is now live.",
@@ -19466,15 +19563,19 @@ async def startup_initialization():
     except Exception as exc:
         print(f"WARNING: could not start onboarding reminder sweep: {exc}")
 
+    global _campaign_niche_email_task
+    _campaign_niche_email_task = asyncio.create_task(_campaign_niche_email_loop())
+
 @app.on_event("shutdown")
 async def shutdown_db_client():
     # Stop the reminder sweep before the DB handle goes away, so a mid-flight
     # pass cannot log spurious "closed client" errors on the way down.
-    task = globals().get("_onboarding_reminder_task")
-    if task is not None:
-        task.cancel()
-        try:
-            await task
-        except (asyncio.CancelledError, Exception):
-            pass
+    for name in ("_onboarding_reminder_task", "_campaign_niche_email_task"):
+        task = globals().get(name)
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
     client.close()
