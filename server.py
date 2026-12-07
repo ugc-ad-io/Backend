@@ -1991,7 +1991,7 @@ async def validate_chat_access(current_user: dict, recipient_id: str, allow_acti
     role = current_user.get("role")
     recipient_role = recipient.get("role")
     if role == UserRole.BUSINESS:
-        fresh_user = await db.users.find_one({"id": current_user["id"]}, {"_id": 0})
+        fresh_user = await db.users.find_one({"id": _brand_ws_id(current_user)}, {"_id": 0}) or {}
         if fresh_user.get("approval_status") != ApprovalStatus.APPROVED:
             raise HTTPException(status_code=403, detail="Brand profile must be approved before starting chat.")
         if float(fresh_user.get("balance") or 0) < MIN_BRAND_CHAT_BALANCE:
@@ -4518,9 +4518,9 @@ def creator_directory_public_view(creator: dict, deliverables_completed: int) ->
         "portfolio": creator_portfolio(creator),
         "content_style": first_non_empty(creator.get("content_style"), profile.get("content_style")) or "",
         "budget_range": first_non_empty(
+            creator_plan_price(creator) or None,
             creator.get("budget_range"),
             profile.get("budget_range"),
-            (profile.get("rate_card") or {}).get("expected_payout"),
             profile.get("expectedPayout"),
         ) or "",
         # Typical turnaround the creator set on their profile; brand cards show "N-day delivery".
@@ -5005,14 +5005,15 @@ def creator_plan_price(creator: dict) -> float:
     """
     profile = creator.get("profile") or {}
     rate_card = profile.get("rate_card") or {}
-    raw = str(rate_card.get("raw_payout") or rate_card.get("expected_payout") or rate_card.get("last_salary") or "")
-    digits = re.sub(r"[^0-9]", "", raw)
-    if digits:
-        return float(digits)
+    for value in (rate_card.get("raw_payout"), rate_card.get("expected_payout"), profile.get("expectedPayout"), rate_card.get("last_salary")):
+        digits = re.sub(r"[^0-9]", "", str(value or ""))
+        if digits and float(digits) > 0:
+            return float(digits)
     # cheapest positive portfolio-card price, across every place a card can live
-    cards = creator.get("portfolio") or profile.get("portfolio_items") or profile.get("portfolio") or []
+    sources = (creator.get("portfolio"), profile.get("portfolio_items"), profile.get("portfolio"))
+    cards = [card for source in sources if isinstance(source, list) for card in source]
     prices = []
-    for c in cards if isinstance(cards, list) else []:
+    for c in cards:
         if not isinstance(c, dict):
             continue
         d = re.sub(r"[^0-9]", "", str(c.get("price") or c.get("price_per_video") or ""))
@@ -6333,7 +6334,8 @@ async def update_creator_profile(data: CreatorProfileUpdate, current_user: dict 
         or ""
     ).strip().lstrip("@")
     if real_name:
-        update_fields["nickname"] = real_name
+        update_fields["nickname"] = (str(profile_data.get("first_name") or profile_data.get("firstName") or real_name.split()[0]).strip()
+                                     if current_user.get("auth_provider") in ("google", "apple") else real_name)
         update_fields["full_name"] = real_name
     if not was_approved:
         update_fields["approval_status"] = ApprovalStatus.PENDING
@@ -8311,14 +8313,16 @@ async def select_creator(campaign_id: str, creator_id: str, current_user: dict =
         if brand_total <= slot_amount:
             surplus = round(slot_amount - brand_total, 2)
             if surplus > 0:
-                await db.users.update_one({"id": current_user['id']}, {"$inc": {"balance": surplus}})
+                await db.users.update_one({"id": _brand_ws_id(current_user)}, {"$inc": {"balance": surplus}})
         else:
             shortfall = round(brand_total - slot_amount, 2)
             topup = await db.users.update_one(
-                {"id": current_user['id'], "balance": {"$gte": shortfall}},
+                {"id": _brand_ws_id(current_user), "balance": {"$gte": shortfall}},
                 {"$inc": {"balance": -shortfall}},
             )
             funded = topup.modified_count == 1
+            if not funded:
+                raise HTTPException(status_code=400, detail="Insufficient wallet balance to fund this creator. Add funds and try again.")
         # Draw this slot out of the pool. Delete the pool once every slot is filled so
         # its leftover (now ₹0) never lingers as a phantom "Budget Reserved" row.
         remaining = round(max(0.0, to_float(reservation.get("reserved_amount") or reservation.get("amount")) - slot_amount), 2)
@@ -8336,10 +8340,12 @@ async def select_creator(campaign_id: str, creator_id: str, current_user: dict =
         # Legacy path (campaign posted before budget-at-post reservation): charge now.
         # Best-effort debit: only deduct if the wallet can cover it.
         debit = await db.users.update_one(
-            {"id": current_user['id'], "balance": {"$gte": brand_total}},
+            {"id": _brand_ws_id(current_user), "balance": {"$gte": brand_total}},
             {"$inc": {"balance": -brand_total}},
         )
         funded = debit.modified_count == 1
+        if not funded:
+            raise HTTPException(status_code=400, detail="Insufficient wallet balance to fund this creator. Add funds and try again.")
         slot_amount = brand_total
     # One held escrow PER creator (a fresh id — never the pool's), so each hire has its
     # own escrow that get_deal_context / payout can resolve by creator_id.

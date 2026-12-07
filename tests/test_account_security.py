@@ -47,6 +47,20 @@ async def test_creator_onboarding_rejects_instagram_handles_and_numeric_kyc_name
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["apple", "google"])
+async def test_social_creator_profile_saves_contact_and_uses_first_name(isolated, provider):
+    creator = {"id": "social-creator", "role": "creator", "auth_provider": provider}
+    await isolated.users.insert_one(dict(creator))
+    data = server.CreatorProfileUpdate(fullName="Akshay Shukla", first_name="Akshay", phone="9876543210", contact_email="creator@example.com")
+    await server.update_creator_profile(data, creator)
+    saved = await isolated.users.find_one({"id": creator["id"]})
+    assert saved["nickname"] == "Akshay"
+    assert saved["full_name"] == "Akshay Shukla"
+    assert saved["profile"]["contact_email"] == "creator@example.com"
+    assert saved["profile"]["phone"] == "9876543210"
+
+
+@pytest.mark.asyncio
 async def test_admin_warning_suspension_and_ban_request_email(isolated, monkeypatch):
     sent = []
     async def notify(*args, **kwargs):

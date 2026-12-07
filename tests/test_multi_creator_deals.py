@@ -82,6 +82,41 @@ def env(monkeypatch):
 
 
 # ------------------------------------------------------------------ a dispute belongs to ONE creator
+def test_brand_team_chat_uses_workspace_wallet(env):
+    member = {"id": "member", "team_of": env.brand, "role": "business"}
+    env.run(env.db.users.update_one({"id": env.brand}, {"$set": {"balance": 2499}}))
+    with pytest.raises(server.HTTPException) as exc:
+        env.run(server.validate_chat_access(member, env.a))
+    assert exc.value.status_code == 403
+    env.run(env.db.users.update_one({"id": env.brand}, {"$set": {"balance": 2500}}))
+    assert env.run(server.validate_chat_access(member, env.a))["id"] == env.a
+
+
+def test_selection_rejects_unfunded_escrow(env):
+    env.run(env.db.campaigns.insert_one({
+        "id": "unfunded", "business_id": env.brand, "status": "active", "title": "Unfunded",
+        "creators_wanted": 1, "bids": [{"creator_id": env.a, "amount": 600}],
+    }))
+    response = env.call("POST", f"/campaigns/unfunded/select-creator?creator_id={env.a}", env.brand_t)
+    assert response.status_code == 400
+    assert "Insufficient wallet" in response.json()["detail"]
+    assert env.run(env.db.escrow.find_one({"campaign_id": "unfunded"})) is None
+    assert not env.run(env.db.campaigns.find_one({"id": "unfunded"})).get("selected_creators")
+
+
+def test_insufficient_reservation_top_up_does_not_consume_pool(env):
+    env.run(env.db.campaigns.insert_one({
+        "id": "topup", "business_id": env.brand, "status": "active", "title": "Top up",
+        "creators_wanted": 1, "bids": [{"creator_id": env.a, "amount": 600}],
+    }))
+    env.run(env.db.escrow.insert_one({"id": "pool", "campaign_id": "topup", "status": "reserved",
+                                     "amount": 100, "reserved_amount": 100, "slot_amount": 100, "slots_total": 1}))
+    response = env.call("POST", f"/campaigns/topup/select-creator?creator_id={env.a}", env.brand_t)
+    assert response.status_code == 400
+    assert env.escrow("pool")["reserved_amount"] == 100
+    assert env.run(env.db.escrow.count_documents({"campaign_id": "topup"})) == 1
+
+
 def test_paid_revision_credits_only_the_submitting_creator_once(env):
     work_id = f"w-{env.a[:4]}"
     env.run(env.db.users.update_one({"id": env.brand}, {"$set": {"balance": 1000}}))
