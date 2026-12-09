@@ -2535,6 +2535,14 @@ async def reserve_campaign_budget(user: dict, campaign_doc: dict) -> Optional[di
     await db.escrow.insert_one(escrow_doc)
     return escrow_doc
 
+
+async def check_campaign_budget(user: dict, campaign_doc: dict) -> None:
+    """Check available funds without reserving them until a creator is selected."""
+    amount = round(campaign_budget_total(campaign_doc), 2)
+    wallet = await db.users.find_one({"id": _brand_ws_id(user)}, {"balance": 1})
+    if to_float((wallet or {}).get("balance")) < amount:
+        raise HTTPException(status_code=400, detail="Insufficient wallet balance for this campaign. Add funds and try again.")
+
 # A brief with this many creators (or more) is a "large multi-creator campaign" and
 # pays the top listing-fee tier. Two creators is where "multi-creator" starts.
 LARGE_CAMPAIGN_MIN_CREATORS = 11
@@ -6397,8 +6405,11 @@ async def update_creator_profile(data: CreatorProfileUpdate, current_user: dict 
     profile_data = data.dict()
     username = cf.normalize_handle(profile_data.pop("username", None))
     instagram = str((profile_data.get("social_links") or {}).get("instagram") or "").strip()
+    if re.fullmatch(r"@[a-z0-9._]{1,30}", instagram, re.IGNORECASE):
+        instagram = f"https://instagram.com/{instagram[1:]}"
+        profile_data["social_links"]["instagram"] = instagram
     if instagram and not re.fullmatch(r"(?:https?://)?(?:www\.)?instagram\.com/[a-z0-9._]+/?(?:[?#][^\s]*)?", instagram, re.IGNORECASE):
-        raise HTTPException(status_code=400, detail="Enter a valid Instagram profile URL, not a username.")
+        raise HTTPException(status_code=400, detail="Enter a valid Instagram profile URL or @username.")
 
     # Optional portfolio enforcement: if the submit carries samples, they must
     # satisfy the 3-5 + metadata rules (PRD 2.7).
@@ -6432,6 +6443,7 @@ async def update_creator_profile(data: CreatorProfileUpdate, current_user: dict 
         update_fields["full_name"] = real_name
     if not was_approved:
         update_fields["approval_status"] = ApprovalStatus.PENDING
+        update_fields.update(_resubmission_fields(current_user, now_str))
     # An already-approved creator editing their profile (details, new work) is NOT sent
     # back for review: the edit applies immediately and they stay approved/discoverable.
 
@@ -6529,6 +6541,8 @@ async def update_business_profile(data: BusinessProfileUpdate, current_user: dic
         "approval_status": new_status,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
+    if not was_approved:
+        set_fields.update(_resubmission_fields(current_user, set_fields["updated_at"]))
     # The brand's name becomes their display name (replaces any auto handle).
     brand_display = str(
         profile_data.get("business_name")
@@ -7365,20 +7379,13 @@ async def submit_campaign_route(campaign_id: str, current_user: dict = Depends(g
     if blocked:
         raise HTTPException(status_code=400, detail=f"'{blocked}' is a restricted category and cannot be advertised on this platform.")
 
-    # Hold the campaign budget on the wallet now (shows as 'on hold' in Transaction
-    # History). Raises 400 if the wallet can't cover it — the brief stays a draft.
-    await reserve_campaign_budget(current_user, campaign)
-    # Platform listing fee (Settings → Listing fee). If it can't be paid, undo the hold.
-    try:
-        await charge_listing_fee(current_user, campaign)
-    except HTTPException:
-        await refund_campaign_reservation(campaign_id, reason="listing_fee_unpaid")
-        raise
+    await check_campaign_budget(current_user, campaign)
 
     # Submitting sends the brief for admin approval — it goes live (ACTIVE) only after
     # an admin approves it, so creators never see un-reviewed campaigns.
     now_iso_str = datetime.now(timezone.utc).isoformat()
     update_fields = {
+        "selection_funded": True,
         "status": CampaignStatus.PENDING_APPROVAL,
         "submitted_at": now_iso_str,
         "updated_at": now_iso_str
@@ -7627,15 +7634,8 @@ async def create_campaign(data: CampaignCreateExtended, current_user: dict = Dep
                                          campaign_doc.get('industry_category'), campaign_doc.get('title'))
         if blocked:
             raise HTTPException(status_code=400, detail=f"'{blocked}' is a restricted category and cannot be advertised on this platform.")
-        # Hold the campaign budget on the wallet now (shows as 'on hold' in Transaction
-        # History). Raises 400 if the wallet can't cover it — the campaign is not created.
-        await reserve_campaign_budget(current_user, campaign_doc)
-        # Platform listing fee (Settings → Listing fee). If it can't be paid, undo the hold.
-        try:
-            await charge_listing_fee(current_user, campaign_doc)
-        except HTTPException:
-            await refund_campaign_reservation(campaign_doc['id'], reason="listing_fee_unpaid")
-            raise
+        await check_campaign_budget(current_user, campaign_doc)
+        campaign_doc['selection_funded'] = True
         now_iso = datetime.now(timezone.utc).isoformat()
         campaign_doc['submitted_at'] = now_iso
         # Awaits admin approval before going live — no approved_at stamp yet.
@@ -8386,7 +8386,7 @@ async def select_creator(campaign_id: str, creator_id: str, current_user: dict =
 
     escrow_id = str(uuid.uuid4())
     deal_amount = float(selected_bid['amount'])
-    brand_fee = brand_commission(deal_amount)
+    brand_fee = 0 if campaign.get('selection_funded') else brand_commission(deal_amount)
     brand_total = round(deal_amount + brand_fee, 2)
 
     # The campaign budget was reserved on the wallet at post time — ONE slot's worth
@@ -8449,7 +8449,7 @@ async def select_creator(campaign_id: str, creator_id: str, current_user: dict =
         "creator_id": creator_id,
         "amount": deal_amount,
         "brand_commission_amount": brand_fee,
-        "brand_commission_percent": commission_percent(),
+        "brand_commission_percent": 0 if campaign.get('selection_funded') else commission_percent(),
         "brand_charged": brand_total,
         "reserved_amount": slot_amount,
         "funded": funded,

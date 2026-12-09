@@ -38,12 +38,36 @@ async def test_restricted_creator_can_read_account_state_but_cannot_write(isolat
 
 
 @pytest.mark.asyncio
-async def test_creator_onboarding_rejects_instagram_handles_and_numeric_kyc_names(isolated):
+async def test_creator_onboarding_rejects_invalid_instagram_and_numeric_kyc_names(isolated):
     creator = {"id": "creator", "role": "creator"}
     with pytest.raises(HTTPException, match="Instagram profile URL"):
-        await server.update_creator_profile(server.CreatorProfileUpdate(social_links={"instagram": "@someone"}), creator)
+        await server.update_creator_profile(server.CreatorProfileUpdate(social_links={"instagram": "https://example.com/person"}), creator)
     with pytest.raises(HTTPException, match="cannot contain numbers"):
         await server.submit_kyc({"full_legal_name": "Test123"}, creator)
+
+
+@pytest.mark.asyncio
+async def test_instagram_handle_is_saved_as_openable_profile_url(isolated):
+    creator = {"id": "creator", "role": "creator"}
+    await isolated.users.insert_one(dict(creator))
+    await server.update_creator_profile(server.CreatorProfileUpdate(social_links={"instagram": "@someone"}), creator)
+    saved = await isolated.users.find_one({"id": "creator"})
+    assert saved["profile"]["social_links"]["instagram"] == "https://instagram.com/someone"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["creator", "business"])
+async def test_full_profile_resubmission_preserves_more_info_history(isolated, role):
+    user = {"id": "applicant", "role": role, "approval_status": "more_info", "review": {"more_info_message": "Please update your details"}}
+    await isolated.users.insert_one(dict(user))
+    if role == "creator":
+        await server.update_creator_profile(server.CreatorProfileUpdate(), user)
+    else:
+        await server.update_business_profile(server.BusinessProfileUpdate(), user)
+    saved = await isolated.users.find_one({"id": "applicant"})
+    assert saved["approval_status"] == "pending"
+    assert saved["review"]["more_info_message"] == "Please update your details"
+    assert saved["review"]["resubmitted_at"]
 
 
 @pytest.mark.asyncio
