@@ -44,9 +44,8 @@ def test_only_positive_profile_evidence_passes(monkeypatch, status, body, valid)
 @pytest.mark.parametrize('role', ['creator', 'business'])
 @pytest.mark.parametrize('result,code', [
     ({'valid': False, 'reason': 'not_found'}, 400),
-    ({'uncertain': True, 'reason': 'unverified'}, 503),
 ])
-async def test_save_cannot_bypass_verification(monkeypatch, role, result, code):
+async def test_confirmed_missing_account_cannot_be_saved(monkeypatch, role, result, code):
     database = AsyncMongoMockClient()['instagram_validation']
     monkeypatch.setattr(server, 'db', database)
     monkeypatch.setattr(server, '_check_instagram_sync', Mock(return_value=result))
@@ -71,3 +70,18 @@ async def test_confirmed_account_saved_as_profile_url(monkeypatch, role):
     await save(model(social_links={'instagram': 'https://www.instagram.com/Example.User/?igsh=abc'}), user)
     saved = await database.users.find_one({'id': user['id']})
     assert saved['profile']['social_links']['instagram'] == 'https://instagram.com/example.user'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('role', ['creator', 'business'])
+@pytest.mark.parametrize('raw', ['https://www.instagram.com/golden.filter/', '@golden.filter'])
+async def test_unavailable_instagram_lookup_does_not_block_valid_profile_save(monkeypatch, role, raw):
+    database = AsyncMongoMockClient()['instagram_best_effort']
+    monkeypatch.setattr(server, 'db', database)
+    monkeypatch.setattr(server, '_check_instagram_sync', Mock(return_value={'uncertain': True, 'reason': 'unverified'}))
+    user = {'id': 'applicant', 'role': role}
+    await database.users.insert_one(dict(user))
+    model, save = (server.CreatorProfileUpdate, server.update_creator_profile) if role == 'creator' else (server.BusinessProfileUpdate, server.update_business_profile)
+    await save(model(social_links={'instagram': raw}), user)
+    saved = await database.users.find_one({'id': user['id']})
+    assert saved['profile']['social_links']['instagram'] == 'https://instagram.com/golden.filter'
