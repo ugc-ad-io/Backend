@@ -47,7 +47,8 @@ async def test_creator_onboarding_rejects_invalid_instagram_and_numeric_kyc_name
 
 
 @pytest.mark.asyncio
-async def test_instagram_handle_is_saved_as_openable_profile_url(isolated):
+async def test_instagram_handle_is_saved_as_openable_profile_url(isolated, monkeypatch):
+    monkeypatch.setattr(server, "_check_instagram_sync", lambda raw: {"valid": True})
     creator = {"id": "creator", "role": "creator"}
     await isolated.users.insert_one(dict(creator))
     await server.update_creator_profile(server.CreatorProfileUpdate(social_links={"instagram": "@someone"}), creator)

@@ -13,13 +13,14 @@
  * matrix in src/utils/adminRoles.js for sidebar + button gating.
  */
 
-const ADMIN_ROLES = ['founder', 'ops_senior', 'ops_regular', 'finance', 'custom'];
+const ADMIN_ROLES = ['founder', 'ops_senior', 'ops_regular', 'finance', 'sales', 'custom'];
 
 const ROLE_LABELS = {
   founder: 'Founder / Admin',
   ops_senior: 'Ops (Senior)',
   ops_regular: 'Operations Team',
   finance: 'Finance',
+  sales: 'Sales',
   custom: 'Custom Admin'
 };
 
@@ -39,6 +40,7 @@ const DISPUTE_CAP = {
   ops_senior: 100000,
   ops_regular: 25000,
   finance: 0,
+  sales: 0,
   custom: 25000
 };
 

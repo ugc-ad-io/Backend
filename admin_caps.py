@@ -11,13 +11,14 @@ Roles:
                  (all / creators-only / brands-only)
 """
 
-ADMIN_ROLES = ["founder", "ops_senior", "ops_regular", "finance", "custom"]
+ADMIN_ROLES = ["founder", "ops_senior", "ops_regular", "finance", "sales", "custom"]
 
 ROLE_LABELS = {
     "founder": "Founder / Admin",
     "ops_senior": "Ops (Senior)",
     "ops_regular": "Operations Team",
     "finance": "Finance",
+    "sales": "Sales",
     "custom": "Custom Admin",
 }
 
@@ -37,6 +38,7 @@ DISPUTE_CAP = {
     "ops_senior": 100000,
     "ops_regular": 25000,
     "finance": 0,
+    "sales": 0,
     "custom": 25000,
 }
 
@@ -58,6 +60,7 @@ CAPS = {
         # Finance owns payout ranges + payment/notification gateway config.
         "edit_settings",
     ],
+    "sales": [],  # Permissions will be defined with the sales workflow.
     "custom": [],  # resolved from the user's own admin_caps
 }
 

@@ -1,0 +1,73 @@
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from fastapi import HTTPException
+from mongomock_motor import AsyncMongoMockClient
+
+import server
+
+
+@pytest.mark.parametrize('value', [
+    '@example.user', 'example.user', 'https://www.instagram.com/example.user/?igsh=abc',
+    'instagram.com/example.user', 'https://instagram.com/EXAMPLE.USER/',
+])
+def test_profile_inputs_normalize(value):
+    assert server._instagram_handle(value) == 'example.user'
+
+
+@pytest.mark.parametrize('value', [
+    '@@person', '@.person', '@person.', '@per..son', '@' + 'a' * 31,
+    'https://instagram.com/' + 'a' * 31, 'https://instagram.com/p/abc',
+    'https://instagram.com/reels/', 'https://instagram.com/accounts/',
+    'https://instagram.com/person/extra', 'https://instagram.com.evil.com/person',
+    'https://evil.com/person', 'https://evil.com@instagram.com/person',
+    'https://instagram.com/person?bad param',
+])
+def test_rejects_non_profile_inputs(value):
+    assert server._instagram_handle(value) == ''
+
+
+@pytest.mark.parametrize('status,body,valid', [
+    (200, '{"username": "example.user"}', True),
+    (200, '{"username":"other.user"}', False),
+    (200, '<link rel="canonical" content="https://www.instagram.com/example.user/">Log in', False),
+    (200, 'Sorry, this page isn\'t available', False),
+    (404, '', False), (429, '', False), (403, '', False),
+])
+def test_only_positive_profile_evidence_passes(monkeypatch, status, body, valid):
+    monkeypatch.setattr(server.requests, 'get', Mock(return_value=SimpleNamespace(status_code=status, text=body)))
+    assert (server._check_instagram_sync('@example.user').get('valid') is True) is valid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('role', ['creator', 'business'])
+@pytest.mark.parametrize('result,code', [
+    ({'valid': False, 'reason': 'not_found'}, 400),
+    ({'uncertain': True, 'reason': 'unverified'}, 503),
+])
+async def test_save_cannot_bypass_verification(monkeypatch, role, result, code):
+    database = AsyncMongoMockClient()['instagram_validation']
+    monkeypatch.setattr(server, 'db', database)
+    monkeypatch.setattr(server, '_check_instagram_sync', Mock(return_value=result))
+    user = {'id': 'applicant', 'role': role}
+    await database.users.insert_one(dict(user))
+    model, save = (server.CreatorProfileUpdate, server.update_creator_profile) if role == 'creator' else (server.BusinessProfileUpdate, server.update_business_profile)
+    with pytest.raises(HTTPException) as exc:
+        await save(model(social_links={'instagram': '@random_handle'}), user)
+    assert exc.value.status_code == code
+    assert 'profile' not in await database.users.find_one({'id': user['id']})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('role', ['creator', 'business'])
+async def test_confirmed_account_saved_as_profile_url(monkeypatch, role):
+    database = AsyncMongoMockClient()['instagram_validation']
+    monkeypatch.setattr(server, 'db', database)
+    monkeypatch.setattr(server, '_check_instagram_sync', Mock(return_value={'valid': True}))
+    user = {'id': 'applicant', 'role': role}
+    await database.users.insert_one(dict(user))
+    model, save = (server.CreatorProfileUpdate, server.update_creator_profile) if role == 'creator' else (server.BusinessProfileUpdate, server.update_business_profile)
+    await save(model(social_links={'instagram': 'https://www.instagram.com/Example.User/?igsh=abc'}), user)
+    saved = await database.users.find_one({'id': user['id']})
+    assert saved['profile']['social_links']['instagram'] == 'https://instagram.com/example.user'

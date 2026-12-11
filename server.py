@@ -1069,9 +1069,38 @@ def _check_website_sync(raw: str) -> dict:
     return {"valid": False, "reason": "unreachable"}
 
 
+def _instagram_handle(raw: str) -> str:
+    value = str(raw or "").strip()
+    match = re.fullmatch(
+        r"(?:(?:https?://)?(?:www\.)?instagram\.com/([a-z0-9._]{1,30})/?(?:[?#][^\s]*)?|@?([a-z0-9._]{1,30}))",
+        value, re.IGNORECASE,
+    )
+    handle = (next((part for part in match.groups() if part), "") if match else "").lower()
+    reserved = {"accounts", "about", "api", "developer", "direct", "directory", "emails", "explore", "legal", "p", "privacy", "reel", "reels", "stories", "tv", "web"}
+    if not handle or handle.startswith(".") or handle.endswith(".") or ".." in handle or handle in reserved:
+        return ""
+    return handle
+
+
+async def _validate_profile_instagram(profile_data: dict):
+    links = profile_data.get("social_links") or {}
+    raw = links.get("instagram")
+    if raw is None or raw == "":
+        return
+    if not isinstance(raw, str) or not _instagram_handle(raw):
+        raise HTTPException(status_code=400, detail="Enter a valid Instagram profile URL or @username.")
+    handle = _instagram_handle(raw)
+    result = await asyncio.to_thread(_check_instagram_sync, handle)
+    if result.get("valid") is not True:
+        if result.get("reason") == "not_found":
+            raise HTTPException(status_code=400, detail="This Instagram account doesn't exist. Check the username.")
+        raise HTTPException(status_code=503, detail="We couldn't confirm this Instagram account. Please try again before submitting.")
+    links["instagram"] = f"https://instagram.com/{handle}"
+
+
 def _check_instagram_sync(raw: str) -> dict:
-    u = (raw or "").strip().lstrip("@")
-    if not re.match(r"^[A-Za-z0-9._]{1,30}$", u):
+    u = _instagram_handle(raw)
+    if not u:
         return {"valid": False, "reason": "format"}
     try:
         r = requests.get(
@@ -1088,12 +1117,12 @@ def _check_instagram_sync(raw: str) -> dict:
                 return {"valid": False, "reason": "not_found"}
             # Positive proof the profile exists (present only on a real profile page,
             # not on Instagram's logged-out login wall).
-            confirmed = (
-                f'"username":"{u.lower()}"' in low
-                or f'content="https://www.instagram.com/{u.lower()}/"' in low
-                or f'@{u.lower()} •' in low
-                or f'alternatename":"@{u.lower()}"' in low
-            )
+            # A canonical URL can simply reflect the requested path on a login
+            # wall. Require actual username data, never HTTP 200 or URL metadata.
+            decoded = html.unescape(body).replace('\\"', '"')
+            confirmed = bool(re.search(
+                r'"username"\s*:\s*"' + re.escape(u) + r'"', decoded, re.IGNORECASE,
+            ))
             if confirmed:
                 return {"valid": True}
             # Instagram showed a login wall — we genuinely can't tell. Don't claim valid.
@@ -2755,6 +2784,10 @@ def normalize_wallet_transaction(source: dict, default_type: str = "Wallet Recha
         "id": source.get("id") or source.get("gateway_order_id") or str(uuid.uuid4()),
         "date": source.get("created_at") or source.get("completed_at") or source.get("updated_at") or now_iso(),
         "type": tx_type,
+        "campaign_id": source.get("campaign_id"),
+        "creator_id": source.get("creator_id"),
+        "campaign_title": source.get("campaign_title"),
+        "creator_name": source.get("creator_name"),
         "reference": source.get("reference") or source.get("gateway_payment_id") or source.get("gateway_order_id") or source.get("campaign_id"),
         "amount": amount,
         "direction": direction,
@@ -4958,7 +4991,7 @@ async def get_business_wallet(current_user: dict = Depends(get_approved_business
 
     brand_campaigns = await db.campaigns.find(
         {"business_id": ws_id},
-        {"_id": 0, "id": 1, "title": 1, "status": 1, "budget": 1, "budget_min": 1, "budget_max": 1, "created_at": 1, "submitted_at": 1},
+        {"_id": 0, "id": 1, "title": 1, "status": 1, "budget": 1, "budget_min": 1, "budget_max": 1, "created_at": 1, "submitted_at": 1, "selected_creator": 1, "selected_creators": 1},
     ).to_list(10000)
     campaign_ids = [campaign.get("id") for campaign in brand_campaigns if campaign.get("id")]
     escrowed_campaign_ids = set()
@@ -4995,6 +5028,8 @@ async def get_business_wallet(current_user: dict = Depends(get_approved_business
                 "created_at": campaign.get("submitted_at") or campaign.get("created_at"),
             }, "Budget Reserved", "debit"))
 
+    from brand_display import enrich_wallet_context
+    await enrich_wallet_context(db, transactions, brand_campaigns)
     transactions.sort(key=lambda item: item.get("date") or "", reverse=True)
 
     return {
@@ -6404,12 +6439,7 @@ async def update_creator_profile(data: CreatorProfileUpdate, current_user: dict 
 
     profile_data = data.dict()
     username = cf.normalize_handle(profile_data.pop("username", None))
-    instagram = str((profile_data.get("social_links") or {}).get("instagram") or "").strip()
-    if re.fullmatch(r"@[a-z0-9._]{1,30}", instagram, re.IGNORECASE):
-        instagram = f"https://instagram.com/{instagram[1:]}"
-        profile_data["social_links"]["instagram"] = instagram
-    if instagram and not re.fullmatch(r"(?:https?://)?(?:www\.)?instagram\.com/[a-z0-9._]+/?(?:[?#][^\s]*)?", instagram, re.IGNORECASE):
-        raise HTTPException(status_code=400, detail="Enter a valid Instagram profile URL or @username.")
+    await _validate_profile_instagram(profile_data)
 
     # Optional portfolio enforcement: if the submit carries samples, they must
     # satisfy the 3-5 + metadata rules (PRD 2.7).
@@ -6531,6 +6561,7 @@ async def update_business_profile(data: BusinessProfileUpdate, current_user: dic
         raise HTTPException(status_code=403, detail="Only businesses can update business profile")
 
     profile_data = data.dict()
+    await _validate_profile_instagram(profile_data)
     # An already-approved brand editing its profile stays approved (see _is_established_member);
     # only a first submission or a reapplication goes to review.
     was_approved = _is_established_member(current_user)
@@ -7924,18 +7955,20 @@ async def enrich_bids_with_creator_names(campaigns: list) -> None:
         bid.get("creator_id")
         for c in campaigns
         for bid in (c.get("bids") or [])
-        if bid.get("creator_id") and not bid.get("creator_name")
+        if bid.get("creator_id")
     }
     if not missing_ids:
         return
     users = await db.users.find(
         {"id": {"$in": list(missing_ids)}},
         {"_id": 0, "id": 1, "nickname": 1, "full_name": 1, "business_name": 1,
-         "profile.business_name": 1, "profile.full_name": 1, "profile.fullName": 1},
+         "profile.business_name": 1, "profile.full_name": 1, "profile.fullName": 1, "kyc_verified": 1},
     ).to_list(10000)
     name_by_id = {u.get("id"): person_display_name(u, u.get("nickname") or "Creator") for u in users}
+    verified_by_id = {u.get("id"): bool(u.get("kyc_verified")) for u in users}
     for c in campaigns:
         for bid in (c.get("bids") or []):
+            bid["creator_kyc_verified"] = verified_by_id.get(bid.get("creator_id"), False)
             if not bid.get("creator_name") and bid.get("creator_id") in name_by_id:
                 bid["creator_name"] = name_by_id[bid["creator_id"]]
 
@@ -8075,8 +8108,41 @@ async def get_campaigns(
     # Brands should see each bidder's real name, not the @handle.
     if current_user.get('role') == UserRole.BUSINESS:
         await enrich_bids_with_creator_names(normalized_campaigns)
+        from brand_display import enrich_brand_progress
+        await enrich_brand_progress(db, normalized_campaigns)
 
     return _json_safe(normalized_campaigns)
+
+@api_router.post("/campaigns/{campaign_id}/bids/{bid_id}/shortlist")
+async def shortlist_brand_bid(campaign_id: str, bid_id: str, data: Dict[str, Any] = Body(...),
+                              current_user: dict = Depends(get_approved_business_user)):
+    campaign = await db.campaigns.find_one({"id": campaign_id}, {"_id": 0})
+    if not campaign or campaign.get("business_id") != _brand_ws_id(current_user):
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    if not any(str(b.get("id") or b.get("creator_id")) == bid_id for b in campaign.get("bids", [])):
+        raise HTTPException(status_code=404, detail="Bid not found")
+    selected = data.get("shortlisted")
+    if not isinstance(selected, bool):
+        raise HTTPException(status_code=400, detail="shortlisted must be true or false")
+    await db.campaigns.update_one({"id": campaign_id, "business_id": _brand_ws_id(current_user)},
+        {"$addToSet" if selected else "$pull": {"shortlisted_bid_ids": bid_id}})
+    return {"shortlisted": selected, "bid_id": bid_id}
+
+
+@api_router.post("/campaigns/{campaign_id}/request-resume")
+async def request_campaign_resume(campaign_id: str, current_user: dict = Depends(get_approved_business_user)):
+    campaign = await db.campaigns.find_one({"id": campaign_id}, {"_id": 0})
+    if not campaign or campaign.get("business_id") != _brand_ws_id(current_user):
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    if campaign.get("status") != "paused":
+        raise HTTPException(status_code=400, detail="Only an on-hold campaign can request resumption")
+    result = await db.campaigns.update_one(
+        {"id": campaign_id, "status": "paused", "resume_requested_at": {"$exists": False}},
+        {"$set": {"resume_requested_at": now_iso(), "resume_requested_by": current_user["id"]}})
+    if result.modified_count:
+        await notify_admins("Campaign resume requested", f"The brand requests resuming '{campaign.get('title') or 'Untitled campaign'}'.", link=f"/admin/campaigns/{campaign_id}")
+    return {"message": "Resume request sent to the team", "requested": True}
+
 
 @api_router.get("/campaigns/{campaign_id}")
 async def get_campaign(campaign_id: str, current_user: dict = Depends(get_current_user)):
@@ -8107,6 +8173,8 @@ async def get_campaign(campaign_id: str, current_user: dict = Depends(get_curren
     # Brands should see each bidder's real name, not the @handle.
     if current_user.get('role') == UserRole.BUSINESS:
         await enrich_bids_with_creator_names([campaign])
+        from brand_display import enrich_brand_progress
+        await enrich_brand_progress(db, [campaign])
 
     # Enrich the SELECTED (hired) creator's details onto the campaign so the
     # brand's campaign page can render the "Creator" card after hiring. Without
@@ -8772,14 +8840,14 @@ async def get_conversations(current_user: dict = Depends(get_current_user)):
             unread_per_partner[other_id] = unread_per_partner.get(other_id, 0) + 1
 
         if other_id not in conversations or item_timestamp > conversations[other_id]['timestamp']:
-            other_user = await db.users.find_one({"id": other_id}, {"_id": 0, "nickname": 1, "full_name": 1, "username": 1, "role": 1, "profile_photo": 1, "profile_picture": 1, "business_name": 1, "profile.business_name": 1, "profile.full_name": 1, "profile.fullName": 1, "profile.logo": 1, "profile.profile_photo": 1, "profile.profile_picture": 1})
+            other_user = await db.users.find_one({"id": other_id}, {"_id": 0, "nickname": 1, "full_name": 1, "username": 1, "role": 1, "kyc_verified": 1, "profile_photo": 1, "profile_picture": 1, "business_name": 1, "profile.business_name": 1, "profile.full_name": 1, "profile.fullName": 1, "profile.logo": 1, "profile.profile_photo": 1, "profile.profile_picture": 1})
             # Fall back to _id — a partner created through the Node backend may carry only
             # `_id`, and looking up by `id` alone silently DROPPED the whole conversation
             # (the "I got a message notification but Messages is empty" bug).
             if not other_user:
                 try:
                     from bson import ObjectId
-                    other_user = await db.users.find_one({"_id": ObjectId(other_id)}, {"_id": 0, "nickname": 1, "full_name": 1, "username": 1, "role": 1, "profile_photo": 1, "profile_picture": 1, "business_name": 1, "profile.business_name": 1, "profile.full_name": 1, "profile.fullName": 1, "profile.logo": 1, "profile.profile_photo": 1, "profile.profile_picture": 1})
+                    other_user = await db.users.find_one({"_id": ObjectId(other_id)}, {"_id": 0, "nickname": 1, "full_name": 1, "username": 1, "role": 1, "kyc_verified": 1, "profile_photo": 1, "profile_picture": 1, "business_name": 1, "profile.business_name": 1, "profile.full_name": 1, "profile.fullName": 1, "profile.logo": 1, "profile.profile_photo": 1, "profile.profile_picture": 1})
                 except Exception:
                     other_user = None
             # Never drop a real message. Show the thread even if the account can't be
@@ -8797,6 +8865,7 @@ async def get_conversations(current_user: dict = Depends(get_current_user)):
                 snippet = item.get("message") or item.get("title") or item.get("type") or ""
                 conversations[other_id] = {
                     "user_id": other_id,
+                    "kyc_verified": bool(other_user.get("kyc_verified")),
                     "nickname": other_user.get('nickname', 'Unknown'),
                     # Real name + @handle exposed separately so the UI can show the
                     # person's NAME (never the auto-generated "@handle") in the list.
@@ -11630,6 +11699,7 @@ async def get_business_briefs(current_user: dict = Depends(get_current_user)):
             "status_bucket": BRIEF_STATUS_BUCKETS.get(raw_status, "sent"),
             "creator_id": counterpart_id,
             "creator_name": person_display_name(counterpart, "Creator"),
+            "creator_kyc_verified": bool(counterpart.get("kyc_verified")),
             "creator_nickname": counterpart.get("nickname"),
             "creator_photo": first_non_empty(
                 counterpart.get("profile_photo"),
@@ -12975,7 +13045,9 @@ async def create_shipping_label(deal_id: str, data: ShipLabelRequest, current_us
     PHASE 1: label + tracking are MOCKED. Replace the marked block below with a
     real Shiprocket 'create order + generate label' call when the API is wired in."""
     campaign, creator_id = await get_brand_deal_context(deal_id, current_user)
-    if campaign.get("status") in ["rejected", "cancelled", "banned"] or campaign.get("booking_status") == "declined":
+    if not creator_id or creator_id not in selected_creator_ids(campaign):
+        raise HTTPException(status_code=400, detail="Select a creator before requesting a shipping label")
+    if campaign.get("status") in ["rejected", "cancelled", "banned", "paused"] or campaign.get("booking_status") == "declined":
         raise HTTPException(status_code=400, detail="This campaign is closed and cannot request shipment")
     if not campaign.get("requires_shipment"):
         raise HTTPException(status_code=400, detail="This deal does not require a shipment")
@@ -13352,7 +13424,7 @@ async def get_business_work_review(current_user: dict = Depends(get_current_user
     creators = await db.users.find(
         {"id": {"$in": list(creator_ids)}},
         {"_id": 0, "id": 1, "nickname": 1, "full_name": 1, "business_name": 1, "username": 1, "email": 1,
-         "profile": 1, "profile_photo": 1},
+         "profile": 1, "profile_photo": 1, "kyc_verified": 1},
     ).to_list(10000) if creator_ids else []
     creator_by_id = {c['id']: c for c in creators}
 
@@ -13384,6 +13456,7 @@ async def get_business_work_review(current_user: dict = Depends(get_current_user
             "title": campaign.get('title') or 'Submitted content',
             "campaign": campaign.get('title') or 'Submitted content',
             "creatorId": creator_id,
+            "kyc_verified": bool(creator.get("kyc_verified")),
             "creator": person_display_name(creator, 'Creator'),
             "photo": (creator.get('profile') or {}).get('profile_photo') or creator.get('profile_photo') or '',
             "files": asset.get('work_files') or [f['url'] for f in asset.get('files') or []],
@@ -14596,7 +14669,7 @@ async def admin_resume_campaign(campaign_id: str, data: CampaignModerationAction
         "$set": {"status": restored, "resumed_at": now,
                  "resumed_by": current_user['id'], "updated_at": now},
         "$unset": {"paused_from_status": "", "pause_reason": "",
-                   "paused_at": "", "paused_by": ""},
+                   "paused_at": "", "paused_by": "", "resume_requested_at": "", "resume_requested_by": ""},
     })
 
     await log_admin_action(current_user, "campaign.resumed", target_type="campaign",
@@ -17084,12 +17157,13 @@ async def update_staff_permissions(data: PermissionUpdate, current_user: dict = 
 # founder's "Grant access" / role-change actions returned 404.
 # ============================================================================
 
-ADMIN_SUB_ROLES = ["founder", "ops_senior", "ops_regular", "finance"]
+ADMIN_SUB_ROLES = ["founder", "ops_senior", "ops_regular", "finance", "sales"]
 ADMIN_ROLE_LABELS = {
     "founder": "Founder / Admin",
     "ops_senior": "Ops (Senior)",
     "ops_regular": "Operations Team",
     "finance": "Finance",
+    "sales": "Sales",
 }
 FOUNDER_EMAIL = (os.environ.get("FOUNDER_EMAIL") or "admin@gmail.com").lower()
 
@@ -18523,7 +18597,10 @@ async def admin_mark_shipped(campaign_id: str, creator_id: Optional[str] = None,
     await log_admin_action(current_user, "shipping.marked_shipped", target_type="deal", target_id=campaign_id,
                            after={"courier": data.get("courier"), "tracking_number": data.get("tracking_number")}, request=request)
     if campaign.get("business_id"):
-        await notify_user(campaign["business_id"], "Product shipped", "Your product has been shipped to the creator.", link="/dashboard/business/shipments", category="deal_updates")
+        creator = await db.users.find_one({"id": target_creator_id}, {"_id": 0}) or {}
+        creator_label = person_display_name(creator, "the selected creator")
+        campaign_label = campaign.get("title") or "your campaign"
+        await notify_user(campaign["business_id"], "Product shipped", f"Your product for {campaign_label} has been shipped to {creator_label}.", link=f"/dashboard/business/campaign/{campaign_id}", category="deal_updates")
     if target_creator_id:
         await notify_event(target_creator_id, "product_shipped", link="/my-deals", category="deal_updates")
     await insert_deal_system_message(campaign, "Shipment dispatched by the platform team.", creator_id=target_creator_id)
