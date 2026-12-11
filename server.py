@@ -1638,17 +1638,21 @@ def check_contact_info_policy(message: str, allowed_domains: Optional[List[str]]
             seen.add(key)
     return {"safe": len(deduped) == 0, "violations": deduped}
 
-async def notify_admins(title: str, message: str, link: Optional[str] = None):
+async def notify_admins(title: str, message: str, link: Optional[str] = None, capability: Optional[str] = None, scope: Optional[str] = None):
     """Alert the ops team. Fans out to a per-admin in-app notification (keyed on
     user_id) so it actually shows in each admin's bell - the notification list
     queries by user_id, so a single target_roles doc was invisible."""
+    from admin_notification_access import admin_can_receive, notification_capability, notification_scope
+    audience = {"required_capability": capability or notification_capability(title, link),
+                "audience_scope": scope or notification_scope(title)}
     now = now_iso()
     # Keep the audit copy.
     await db.admin_notifications.insert_one({
         "id": str(uuid.uuid4()), "title": title, "message": message, "type": "warning",
         "link": link, "target_roles": [UserRole.ADMIN], "created_at": now, "created_by": "system",
     })
-    admins = await db.users.find({"role": UserRole.ADMIN}, {"_id": 0, "id": 1}).to_list(500)
+    admins = await db.users.find({"role": UserRole.ADMIN}, {"_id": 0}).to_list(None)
+    admins = [a for a in admins if a.get("id") and admin_can_receive(a, audience)]
     if not admins:
         return
     await db.in_app_notifications.insert_many([{
@@ -1661,6 +1665,7 @@ async def notify_admins(title: str, message: str, link: Optional[str] = None):
         "read": False,
         "created_at": now,
         "created_by": "system",
+        **audience,
     } for a in admins if a.get("id")])
 
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://www.ugcad.io")
@@ -7756,7 +7761,7 @@ def shortlist_candidate_public(candidate: dict, creator: Optional[dict], deliver
 
 
 @api_router.get("/admin/match-queue")
-async def get_match_queue(current_user: dict = Depends(require_cap("review_applications"))):
+async def get_match_queue(current_user: dict = Depends(require_cap("manage_briefs"))):
     """Ops view: briefs that requested matches and await a shortlist."""
     if current_user["role"] not in OPS_ROLES:
         raise HTTPException(status_code=403, detail="Only ops/admin can view the match queue")
@@ -7768,7 +7773,7 @@ async def get_match_queue(current_user: dict = Depends(require_cap("review_appli
 
 
 @api_router.post("/admin/campaigns/{campaign_id}/shortlist")
-async def create_campaign_shortlist(campaign_id: str, data: ShortlistCreate, current_user: dict = Depends(require_cap("review_applications"))):
+async def create_campaign_shortlist(campaign_id: str, data: ShortlistCreate, current_user: dict = Depends(require_cap("manage_briefs"))):
     """Ops submits a 3-5 creator shortlist (with a 'why we chose them' note each)."""
     if current_user["role"] not in OPS_ROLES:
         raise HTTPException(status_code=403, detail="Only ops/admin can create a shortlist")
@@ -7938,7 +7943,7 @@ async def get_creator_capacity_status(current_user: dict = Depends(get_current_u
 
 
 @api_router.get("/admin/match-metrics")
-async def get_match_metrics(current_user: dict = Depends(require_cap("review_applications"))):
+async def get_match_metrics(current_user: dict = Depends(require_cap("manage_briefs"))):
     """PRD 5.8: aggregate match-interaction metrics for ops (not shown publicly)."""
     if current_user["role"] not in OPS_ROLES:
         raise HTTPException(status_code=403, detail="Only ops/admin can view match metrics")
@@ -14413,7 +14418,7 @@ async def approve_profile(data: ApprovalAction, current_user: dict = Depends(req
     return {"success": True, "message": "Profile updated", "approval_status": status}
 
 @api_router.get("/admin/pending-campaigns")
-async def get_pending_campaigns(current_user: dict = Depends(require_cap("review_applications"))):
+async def get_pending_campaigns(current_user: dict = Depends(require_cap("manage_briefs"))):
     if current_user['role'] not in [UserRole.ADMIN, UserRole.CAMPAIGN_MANAGER, UserRole.SUPPORT_STAFF]:
         raise HTTPException(status_code=403, detail="Admin access required")
     
@@ -14425,7 +14430,7 @@ async def get_pending_campaigns(current_user: dict = Depends(require_cap("review
     return _json_safe(campaigns)
 
 @api_router.post("/admin/approve-campaign")
-async def approve_campaign(data: ApprovalAction, current_user: dict = Depends(require_cap("review_applications"))):
+async def approve_campaign(data: ApprovalAction, current_user: dict = Depends(require_cap("manage_briefs"))):
     if current_user['role'] not in [UserRole.ADMIN, UserRole.CAMPAIGN_MANAGER]:
         raise HTTPException(status_code=403, detail="Admin access required")
 
@@ -16699,6 +16704,16 @@ async def get_my_notifications(current_user: dict = Depends(get_current_user), b
     both brands and creators. Derive the tag here from `created_by`: if an admin
     authored it, surface it as an admin message - retroactively, with no migration.
     """
+    if current_user.get('role') == UserRole.ADMIN:
+        from admin_notification_access import admin_can_receive, notification_destination
+        visible = []
+        async for notification in db.in_app_notifications.find({'user_id': current_user['id']}, {'_id': 0}).sort('created_at', -1):
+            if admin_can_receive(current_user, notification):
+                notification['link'] = notification_destination(notification)
+                visible.append(notification)
+                if len(visible) == 50:
+                    break
+        return visible
     if background_tasks is not None:
         background_tasks.add_task(_recover_address_notifications_safely, current_user)
     else:
@@ -16742,6 +16757,12 @@ async def get_my_notifications(current_user: dict = Depends(get_current_user), b
 @api_router.get("/notifications/unread-count")
 async def get_unread_count(current_user: dict = Depends(get_current_user)):
     """Get count of unread notifications"""
+    if current_user.get('role') == UserRole.ADMIN:
+        from admin_notification_access import admin_can_receive
+        count = 0
+        async for notification in db.in_app_notifications.find({'user_id': current_user['id'], 'read': False}, {'_id': 0}):
+            count += int(admin_can_receive(current_user, notification))
+        return {'count': count}
     count = await db.in_app_notifications.count_documents({
         "user_id": current_user['id'],
         "read": False
@@ -17918,8 +17939,10 @@ async def get_platform_settings() -> dict:
 
 @api_router.get("/admin/gst")
 async def admin_list_gst(status: Optional[str] = None,
-                         current_user: dict = Depends(require_cap("review_applications"))):
+                         current_user: dict = Depends(require_cap("manage_gst"))):
     """Brands awaiting (or holding) GST verification. Defaults to the pending queue."""
+    if not admin_caps.in_scope(current_user, 'business'):
+        raise HTTPException(status_code=403, detail="This queue is outside your assigned scope")
     query: Dict[str, Any] = {"role": UserRole.BUSINESS, "gst.status": {"$exists": True}}
     if status and status != "all":
         query["gst.status"] = status
@@ -17949,12 +17972,12 @@ async def admin_list_gst(status: Optional[str] = None,
 
 @api_router.post("/admin/gst/{user_id}")
 async def admin_review_gst(user_id: str, data: AdminGSTReview,
-                           current_user: dict = Depends(require_cap("review_applications"))):
+                           current_user: dict = Depends(require_cap("manage_gst"))):
     """Approve or reject a brand's GSTIN. Approving is what unlocks wallet funding."""
     user = await db.users.find_one({"id": user_id})
     if not user or user.get("role") != UserRole.BUSINESS:
         raise HTTPException(status_code=404, detail="Brand not found")
-    if not admin_caps.in_scope(current_user, user):
+    if not admin_caps.in_scope(current_user, user['role']):
         raise HTTPException(status_code=403, detail="This account is outside your assigned scope")
 
     gst = user.get("gst") or {}
@@ -19131,7 +19154,9 @@ async def admin_my_assigned(current_user: dict = Depends(require_cap("my_users")
 # submitted_at, *_url, rejection_reason}). Until a creator submission flow is wired,
 # the queue simply returns whatever has been submitted (empty is fine — no more 404).
 @api_router.get("/admin/kyc")
-async def admin_list_kyc(status: str = "pending", current_user: dict = Depends(require_cap("review_applications"))):
+async def admin_list_kyc(status: str = "pending", current_user: dict = Depends(require_cap("manage_kyc"))):
+    if not admin_caps.in_scope(current_user, 'creator'):
+        raise HTTPException(status_code=403, detail="This queue is outside your assigned scope")
     query = {"role": UserRole.CREATOR, "kyc": {"$exists": True, "$ne": None}}
     if status and status != "all":
         query["kyc.status"] = status
@@ -19142,7 +19167,9 @@ async def admin_list_kyc(status: str = "pending", current_user: dict = Depends(r
 
 @api_router.post("/admin/kyc/{user_id}/review")
 async def admin_review_kyc(user_id: str, data: Dict[str, Any] = Body(...),
-                           current_user: dict = Depends(require_cap("review_applications"))):
+                           current_user: dict = Depends(require_cap("manage_kyc"))):
+    if not admin_caps.in_scope(current_user, 'creator'):
+        raise HTTPException(status_code=403, detail="This account is outside your assigned scope")
     action = str(data.get("action") or "").lower()
     if action not in ("approve", "reject"):
         raise HTTPException(status_code=400, detail="action must be 'approve' or 'reject'")
@@ -19243,6 +19270,8 @@ async def live_revision(current_user: dict = Depends(get_current_user)):
 from live_updates import LiveUpdatesMiddleware
 app.add_middleware(LiveUpdatesMiddleware, database=lambda: db)
 
+from support_tickets import make_support_router
+api_router.include_router(make_support_router(lambda: db, get_current_user, get_deal_context, notify_user, notify_admins))
 app.include_router(api_router)
 
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -19700,6 +19729,19 @@ DB_INDEXES = {
 async def ensure_indexes():
     """Run in the background at boot; one failed index must never stop the others or the app."""
     created = 0
+    for collection, key, unique in [
+        ('support_tickets', 'id', True), ('support_tickets', 'open_key', True),
+        ('support_tickets', [('requester_id', 1), ('creation_request_id', 1)], True),
+        ('support_tickets', [('requester_id', 1), ('updated_at', -1)], False),
+        ('support_tickets', [('requester_role', 1), ('updated_at', -1)], False),
+        ('support_messages', 'id', True),
+        ('support_messages', [('ticket_id', 1), ('created_at', -1), ('id', -1)], False),
+        ('support_reads', [('user_id', 1), ('ticket_id', 1)], True),
+    ]:
+        try:
+            await db[collection].create_index(key, unique=unique)
+        except Exception as exc:
+            logger.warning('Could not create support index %s.%s: %s', collection, key, exc)
     for collection, keys in DB_INDEXES.items():
         for key in keys:
             try:

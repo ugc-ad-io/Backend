@@ -24,6 +24,8 @@ ROLE_LABELS = {
 
 # Every grantable capability (the custom-admin toggle list).
 ALL_CAPS = [
+    "manage_briefs", "manage_kyc", "manage_gst",
+    "manage_support",
     "review_applications", "my_users", "manage_deals", "rule_disputes", "manage_shipping",
     "release_payouts", "adjust_wallet", "warn_suspend_users", "ban_users",
     "view_financials", "generate_reports", "export_tax", "user_management",
@@ -47,11 +49,15 @@ DISPUTE_CAP = {
 CAPS = {
     "founder": ["*"],
     "ops_senior": [
+        "manage_briefs", "manage_kyc", "manage_gst",
+        "manage_support",
         "review_applications", "my_users", "manage_deals", "rule_disputes", "manage_shipping",
         "release_payouts", "adjust_wallet", "warn_suspend_users", "view_financials",
         "generate_reports", "user_management", "content_moderation", "view_audit",
     ],
     "ops_regular": [
+        "manage_briefs", "manage_kyc", "manage_gst",
+        "manage_support",
         "review_applications", "my_users", "manage_deals", "rule_disputes", "manage_shipping",
         "release_payouts", "generate_reports", "content_moderation", "view_audit",
     ],
