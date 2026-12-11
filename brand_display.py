@@ -1,14 +1,24 @@
 """Read-only brand display facts shared by campaign lists and detail responses."""
 from collections import defaultdict
+import asyncio
 
 
 async def enrich_brand_progress(db, campaigns):
-    ids = [c['id'] for c in campaigns if c.get('id')]
-    if not ids:
+    if not campaigns:
         return
-    works = await db.work_submissions.find({'campaign_id': {'$in': ids}}, {'_id': 0}).to_list(10000)
-    escrows = await db.escrow.find({'campaign_id': {'$in': ids}}, {'_id': 0}).to_list(10000)
-    shipments = await db.shipments.find({'campaign_id': {'$in': ids}}, {'_id': 0}).to_list(10000)
+    fixed_statuses = {'draft', 'pending_approval', 'rejected', 'paused', 'cancelled',
+                      'banned', 'awaiting_brand_confirmation', 'completed'}
+    ids = [c['id'] for c in campaigns if c.get('id') and c.get('status') not in fixed_statuses
+           and (c.get('selected_creators') or c.get('selected_creator'))]
+    query = {'campaign_id': {'$in': ids}}
+    works, escrows, shipments = await asyncio.gather(
+        db.work_submissions.find(query, {'_id': 0, 'campaign_id': 1, 'creator_id': 1,
+            'status': 1, 'submitted_at': 1, 'created_at': 1}).to_list(10000),
+        db.escrow.find(query, {'_id': 0, 'campaign_id': 1, 'creator_id': 1,
+            'status': 1, 'payout_status': 1}).to_list(10000),
+        db.shipments.find(query, {'_id': 0, 'campaign_id': 1, 'creator_id': 1,
+            'status': 1, 'courier_status': 1, 'shipped_at': 1}).to_list(10000),
+    ) if ids else ([], [], [])
     grouped = []
     for rows in (works, escrows, shipments):
         by_campaign = defaultdict(list)

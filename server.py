@@ -8220,9 +8220,8 @@ async def get_campaign(campaign_id: str, current_user: dict = Depends(get_curren
 
     # Brands should see each bidder's real name, not the @handle.
     if current_user.get('role') == UserRole.BUSINESS:
-        await enrich_bids_with_creator_names([campaign])
         from brand_display import enrich_brand_progress
-        await enrich_brand_progress(db, [campaign])
+        await asyncio.gather(enrich_bids_with_creator_names([campaign]), enrich_brand_progress(db, [campaign]))
 
     # Enrich the SELECTED (hired) creator's details onto the campaign so the
     # brand's campaign page can render the "Creator" card after hiring. Without
@@ -8238,7 +8237,7 @@ async def get_campaign(campaign_id: str, current_user: dict = Depends(get_curren
             {"id": creator_id, "name": person_display_name(hired_by_id.get(creator_id, {}), "Creator")}
             for creator_id in sel_ids
         ]
-        sel = await db.users.find_one({"id": sel_ids[0]}, {"_id": 0}) or {}
+        sel = hired_by_id.get(sel_ids[0], {})
         prof = sel.get("profile") or {}
         campaign.setdefault("selected_creator_name", person_display_name(sel, "Creator"))
         campaign.setdefault("creator_name", campaign["selected_creator_name"])
@@ -11687,15 +11686,18 @@ async def get_my_deals(current_user: dict = Depends(get_current_user), summary: 
     return await build_deal_rows([[person_deal_id(c, current_user['id'])] for c in campaigns], current_user)
 
 @api_router.get("/deals/business")
-async def get_business_deals(current_user: dict = Depends(get_current_user)):
+async def get_business_deals(current_user: dict = Depends(get_current_user), campaign_id: Optional[str] = None):
     if current_user['role'] != UserRole.BUSINESS:
         raise HTTPException(status_code=403, detail="Only brands can access this")
 
-    campaigns = await db.campaigns.find({
+    query = {
         "business_id": _brand_ws_id(current_user),  # team members see the owner's deals
         "$or": [{"selected_creators": {"$nin": [None, [], ""]}}, {"selected_creator": {"$nin": [None, ""]}}],
         "archived_by_brand": {"$ne": True},  # hide what the brand has archived
-    }, {"_id": 0}).sort("updated_at", -1).to_list(200)
+    }
+    if campaign_id:
+        query['id'] = campaign_id
+    campaigns = await db.campaigns.find(query, {"_id": 0}).sort("updated_at", -1).to_list(200)
     # Newest first, same as the creator's list.
     campaigns.sort(key=lambda c: str(c.get("updated_at") or c.get("created_at") or ""), reverse=True)
 
