@@ -4619,7 +4619,7 @@ def campaign_matches_creator_niche(campaign: dict, creator: dict) -> bool:
 
 async def queue_campaign_niche_emails(campaign: dict) -> int:
     """Queue one email per eligible matching creator, only for a live public campaign."""
-    if campaign.get("status") != CampaignStatus.ACTIVE or campaign.get("visibility") == PRIVATE_VISIBILITY:
+    if campaign.get("status") != CampaignStatus.ACTIVE or campaign.get("visibility") == PRIVATE_VISIBILITY or campaign.get("hiring_on_hold"):
         return 0
     campaign_id = campaign.get("id")
     if not campaign_id:
@@ -4664,6 +4664,7 @@ async def process_campaign_niche_emails(limit: int = 100) -> int:
                         and not creator.get("banned") and not creator.get("suspended")
                         and creator.get("email") and campaign and campaign.get("status") == CampaignStatus.ACTIVE
                         and campaign.get("visibility") != PRIVATE_VISIBILITY
+                        and not campaign.get("hiring_on_hold")
                         and campaign_matches_creator_niche(campaign, creator))
             if not eligible or not await _email_category_allowed(creator, "brief_matches"):
                 await db.campaign_niche_emails.update_one({"_id": job["_id"], "lease_until": lease}, {"$set": {"status": "skipped"}})
@@ -7820,6 +7821,7 @@ async def invite_shortlist_candidate(campaign_id: str, creator_id: str, data: Sh
         raise HTTPException(status_code=404, detail="Campaign not found")
     if campaign.get("business_id") != _brand_ws_id(current_user):
         raise HTTPException(status_code=403, detail="You can only invite from your own brief")
+    ensure_campaign_hiring_available(campaign)
     shortlist = campaign.get("shortlist", [])
     if not any(c.get("creator_id") == creator_id for c in shortlist):
         raise HTTPException(status_code=400, detail="That creator is not on this brief's shortlist.")
@@ -8069,7 +8071,8 @@ async def get_campaigns(
         ]
         query = {
             "$or": [
-                {"status": CampaignStatus.ACTIVE, "visibility": {"$ne": PRIVATE_VISIBILITY}},
+                {"status": CampaignStatus.ACTIVE, "visibility": {"$ne": PRIVATE_VISIBILITY},
+                 "hiring_on_hold": {"$ne": True}},
                 # The invited creator still sees their own brief here, in any status an
                 # admin has already cleared. Checks BOTH the legacy singular field and
                 # the `selected_creators` array — the singular only ever holds the
@@ -8141,6 +8144,37 @@ async def shortlist_brand_bid(campaign_id: str, bid_id: str, data: Dict[str, Any
     await db.campaigns.update_one({"id": campaign_id, "business_id": _brand_ws_id(current_user)},
         {"$addToSet" if selected else "$pull": {"shortlisted_bid_ids": bid_id}})
     return {"shortlisted": selected, "bid_id": bid_id}
+
+
+@api_router.post("/campaigns/{campaign_id}/hiring-hold")
+async def set_campaign_hiring_hold(campaign_id: str, data: Dict[str, Any] = Body(...),
+                                   current_user: dict = Depends(get_approved_business_user)):
+    """Pause recruitment only; existing creator deals, work and escrow stay active."""
+    campaign = await db.campaigns.find_one({"id": campaign_id}, {"_id": 0})
+    if not campaign or campaign.get("business_id") != _brand_ws_id(current_user):
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    on_hold = data.get("on_hold")
+    if not isinstance(on_hold, bool):
+        raise HTTPException(status_code=400, detail="on_hold must be true or false")
+    allowed = [CampaignStatus.ACTIVE, CampaignStatus.IN_PROGRESS, "work_submitted"]
+    if campaign.get("status") not in allowed:
+        raise HTTPException(status_code=400, detail="Only a live brief can change its hiring hold. Team pauses require a resume request.")
+    if on_hold and (campaign.get("hiring_closed_at") or
+                    len(selected_creator_ids(campaign)) >= campaign_creators_wanted(campaign)):
+        raise HTTPException(status_code=400, detail="There are no open creator slots to put on hold")
+    now = now_iso()
+    result = await db.campaigns.update_one(
+        {"id": campaign_id, "business_id": _brand_ws_id(current_user), "status": {"$in": allowed}},
+        {"$set": {"hiring_on_hold": on_hold, "hiring_hold_updated_at": now,
+                  "hiring_hold_updated_by": current_user["id"], "updated_at": now}})
+    if not result.matched_count:
+        raise HTTPException(status_code=409, detail="The campaign changed. Refresh and try again.")
+    return {"hiring_on_hold": on_hold}
+
+
+def ensure_campaign_hiring_available(campaign: dict) -> None:
+    if campaign.get("hiring_on_hold") or campaign.get("status") in ["paused", "banned", "cancelled", "rejected"]:
+        raise HTTPException(status_code=409, detail="Hiring is on hold for this brief. Resume hiring before adding or selecting creators.")
 
 
 @api_router.post("/campaigns/{campaign_id}/request-resume")
@@ -8288,6 +8322,7 @@ async def submit_bid(campaign_id: str, data: BidCreate, current_user: dict = Dep
     campaign = await db.campaigns.find_one({"id": campaign_id})
     if not campaign or campaign['status'] != CampaignStatus.ACTIVE:
         raise HTTPException(status_code=400, detail="Campaign not available for bidding")
+    ensure_campaign_hiring_available(campaign)
     if campaign.get("visibility") == PRIVATE_VISIBILITY:
         # A private brief goes to one named creator, who accepts, declines or counters it
         # from Messages / My Deals. There is nothing to bid on.
@@ -8440,6 +8475,7 @@ async def select_creator(campaign_id: str, creator_id: str, current_user: dict =
     campaign = await db.campaigns.find_one({"id": campaign_id})
     if not campaign or campaign['business_id'] != _brand_ws_id(current_user):
         raise HTTPException(status_code=403, detail="Not authorized")
+    ensure_campaign_hiring_available(campaign)
     
     # Get creator details
     creator = await db.users.find_one({"id": creator_id}, {"_id": 0, "nickname": 1, "full_name": 1, "business_name": 1, "profile.business_name": 1, "profile.full_name": 1, "profile.fullName": 1, "email": 1})
@@ -8751,7 +8787,7 @@ async def finish_hiring(campaign_id: str, current_user: dict = Depends(get_curre
     await db.campaigns.update_one(
         {"id": campaign_id},
         {"$set": {"creators_wanted": len(hired), "status": CampaignStatus.IN_PROGRESS,
-                  "hiring_closed_at": datetime.now(timezone.utc).isoformat()}},
+                  "hiring_closed_at": datetime.now(timezone.utc).isoformat(), "hiring_on_hold": False}},
     )
 
     await notify_user(
@@ -9007,6 +9043,11 @@ async def create_chat_action_card(data: ChatActionCardCreate, current_user: dict
     if data.type == "raise_dispute" and current_user.get("role") == UserRole.CREATOR:
         raise HTTPException(status_code=403, detail="Creators can't open a dispute directly. Try to resolve it with the brand, then use 'Escalate to admin' if you need help.")
     fields = await validate_action_card_payload(data, current_user)
+    if data.type in DEAL_FORMING_CARD_TYPES:
+        linked_id = data.deal_id or fields.get("campaign_id")
+        campaign = await get_campaign_by_deal_id(linked_id) if linked_id else None
+        if campaign and not set([current_user["id"], data.recipient_id]).intersection(selected_creator_ids(campaign)):
+            ensure_campaign_hiring_available(campaign)
     created_at = now_iso()
     card = {
         "id": str(uuid.uuid4()),
@@ -9522,6 +9563,14 @@ async def respond_chat_action_card(card_id: str, data: ChatActionCardRespond, cu
 
     if data.action not in card.get("available_actions", []):
         raise HTTPException(status_code=400, detail="Action is not available for this card.")
+
+    # A pending invitation cannot bypass the brand's hiring hold. Existing
+    # creators' delivery, revision and payment cards remain available.
+    if data.action in ["accept", "counter"] and card.get("type") in DEAL_FORMING_CARD_TYPES:
+        linked_id = card.get("deal_id") or (card.get("fields") or {}).get("campaign_id")
+        linked_campaign = await get_campaign_by_deal_id(linked_id) if linked_id else None
+        if linked_campaign and not set(card.get("participants") or []).intersection(selected_creator_ids(linked_campaign)):
+            ensure_campaign_hiring_available(linked_campaign)
 
     # Declining an offer: require a structured reason and moderate the comment.
     decline_reason = None

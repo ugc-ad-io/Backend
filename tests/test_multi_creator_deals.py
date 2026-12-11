@@ -82,6 +82,22 @@ def env(monkeypatch):
 
 
 # ------------------------------------------------------------------ a dispute belongs to ONE creator
+def test_brand_hiring_hold_keeps_existing_creator_approval_and_payment_available(env):
+    # These are fresh submissions, so the automatic review deadline has not passed.
+    env.run(env.db.work_submissions.update_many({}, {"$set": {"submitted_at": server.now_iso()}}))
+    env.run(env.db.campaigns.update_one({"id": "mc1"}, {"$set": {"status": "active", "creators_wanted": 3}}))
+    response = env.call("POST", "/campaigns/mc1/hiring-hold", env.brand_t, json={"on_hold": True})
+    assert response.status_code == 200, response.text
+    response = env.call("POST", f"/work/w-{env.a[:4]}/approve", env.brand_t)
+    assert response.status_code == 200, response.text
+    assert env.escrow("e-a")["status"] == "released"
+    assert env.escrow("e-b")["status"] == "held"
+    campaign = env.run(env.db.campaigns.find_one({"id": "mc1"}))
+    assert campaign["hiring_on_hold"] is True
+    assert campaign["selected_creators"] == [env.a, env.b]
+    assert campaign["creators_wanted"] == 3
+
+
 def test_brand_team_chat_uses_workspace_wallet(env):
     member = {"id": "member", "team_of": env.brand, "role": "business"}
     env.run(env.db.users.update_one({"id": env.brand}, {"$set": {"balance": 2499}}))
