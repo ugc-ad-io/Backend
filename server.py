@@ -55,6 +55,7 @@ from campaign_helpers import (
     creator_editing_fee,
 )
 import admin_caps
+import sales_module as sales
 from portfolio_helpers import creator_portfolio
 from review_helpers import received_review_query, review_summary
 from notification_context import enrich_notification_context
@@ -291,15 +292,19 @@ class SignupRequest(BaseModel):
     phone: str
     dial_code: str = "+91"
 
+    referral_code: Optional[str] = Field(default=None, max_length=80)
+
 class LoginRequest(BaseModel):
     email: str  # email OR mobile number (the field keeps its name for old clients)
     password: str
 
 class GoogleAuthRequest(BaseModel):
+    referral_code: Optional[str] = Field(default=None, max_length=80)
     credential: str                      # Google ID token (JWT) from GIS
     role: Optional[UserRole] = None      # used only when creating a new account
 
 class AppleAuthRequest(BaseModel):
+    referral_code: Optional[str] = Field(default=None, max_length=80)
     identity_token: str                  # Apple identity token (JWT) from ASAuthorization
     role: Optional[UserRole] = None      # used only when creating a new account
     # Apple returns the name ONLY on the very first authorization, and never in
@@ -993,6 +998,17 @@ async def get_current_user(request: Request, credentials: HTTPAuthorizationCrede
         await enforce_suspension(user, allow_restricted=True)
         if user.get("suspended") and request.method not in ("GET", "HEAD", "OPTIONS"):
             raise HTTPException(status_code=403, detail="Account suspended: actions are disabled. Contact support@ugcad.io.")
+    # Sales access is isolated even from legacy endpoints that only check role == admin.
+    if user.get("role") == "admin" and user.get("admin_role") in sales.SALES_ROLES:
+        route = request.url.path.rstrip("/")
+        permitted = route.startswith(("/api/sales/", "/api/notifications/", "/api/auth/", "/api/device/")) or route in ("/api/notifications", "/api/live/revision", "/api/device-token")
+        if not permitted:
+            raise HTTPException(status_code=403, detail="Your sales login can only access the sales workspace")
+    if user.get("role") == "business" and user.get("salesperson_id"):
+        if (user.get("sales_last_seen_at") or "") < (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat():
+            stamp = now_iso()
+            await db.users.update_one({"id": user["id"]}, {"$set": {"sales_last_seen_at": stamp}})
+            user["sales_last_seen_at"] = stamp
     delegated_admin_id = payload.get("delegated_admin_id")
     if delegated_admin_id:
         admin = await db.users.find_one({"id": delegated_admin_id}, {"_id": 0})
@@ -2965,6 +2981,7 @@ async def credit_wallet_for_successful_transaction(transaction: dict, gateway_pa
         )
 
     updated = await db.payment_transactions.find_one({"id": transaction["id"]}, {"_id": 0})
+    await sales.record_recharge(db, updated)
     wallet_user = await db.users.find_one({"id": transaction.get("user_id")}, {"_id": 0, "balance": 1})
     return {"transaction": updated, "wallet_balance": to_float((wallet_user or {}).get("balance"))}
 
@@ -3869,7 +3886,9 @@ async def signup(data: SignupRequest):
         user_doc["level"] = cf.DEFAULT_CREATOR_LEVEL
         user_doc["handle_locked"] = False
 
+    user_doc.update(await sales.referral_fields(db, data.referral_code, data.role))
     await db.users.insert_one(user_doc)
+    await sales.link_referral_brand(db, user_doc)
     token = create_token(user_id, data.email, data.role)
 
     # First thing the person sees in their notification bell — without this the
@@ -4050,7 +4069,9 @@ async def google_auth(data: GoogleAuthRequest, totp_token: Optional[str] = None)
             user_doc["level"] = cf.DEFAULT_CREATOR_LEVEL
             user_doc["handle_locked"] = False
 
+        user_doc.update(await sales.referral_fields(db, data.referral_code, role))
         await db.users.insert_one(user_doc)
+        await sales.link_referral_brand(db, user_doc)
         user = user_doc
         await send_welcome_notification(user_id, role)
     else:
@@ -4256,7 +4277,9 @@ async def apple_auth(data: AppleAuthRequest, totp_token: Optional[str] = None):
             user_doc["level"] = cf.DEFAULT_CREATOR_LEVEL
             user_doc["handle_locked"] = False
 
+        user_doc.update(await sales.referral_fields(db, data.referral_code, role))
         await db.users.insert_one(user_doc)
+        await sales.link_referral_brand(db, user_doc)
         user = user_doc
         await send_welcome_notification(user_id, role)
     else:
@@ -5217,7 +5240,7 @@ def creator_plan_price(creator: dict) -> float:
     return min(prices) if prices else 0.0
 
 
-def quote_brief(creator: dict, video_count) -> dict:
+def quote_brief(creator: dict, video_count, brand=None) -> dict:
     """Price a brief. Raises 400 if the creator never published a rate."""
     try:
         count = max(1, int(video_count or 1))
@@ -5227,13 +5250,13 @@ def quote_brief(creator: dict, video_count) -> dict:
     if price <= 0:
         raise HTTPException(status_code=400, detail="This creator hasn't set a price yet. Message them to agree on one.")
     subtotal = round(price * count, 2)
-    fee = brand_commission(subtotal)
+    fee = brand_commission(subtotal, brand)
     return {
         "video_count": count,
         "unit_price": price,
         "subtotal": subtotal,
         "fee": fee,
-        "fee_percent": commission_percent(),
+        "fee_percent": sales.brand_fee_percent(brand, commission_percent()),
         "total": round(subtotal + fee, 2),
     }
 
@@ -5244,7 +5267,7 @@ async def checkout_quote(creator_id: str, video_count: int = 1,
     creator = await db.users.find_one({"id": creator_id}, {"_id": 0})
     if not creator or creator.get("role") != UserRole.CREATOR:
         raise HTTPException(status_code=404, detail="Creator not found")
-    q = quote_brief(creator, video_count)
+    q = quote_brief(creator, video_count, current_user)
     balance = to_float(current_user.get("balance"))
     return {
         **q,
@@ -5263,7 +5286,7 @@ async def checkout_brief(data: CheckoutBriefCreate,
     if creator.get("approval_status") != ApprovalStatus.APPROVED:
         raise HTTPException(status_code=400, detail="This creator is not accepting briefs yet.")
 
-    q = quote_brief(creator, data.video_count)
+    q = quote_brief(creator, data.video_count, current_user)
     total = q["total"]
 
     # Debit and balance-check in ONE atomic update. A find-then-update would let two
@@ -5488,7 +5511,7 @@ async def respond_to_booking(campaign_id: str, data: BookingRespond,
             "proposed_at": now,
             "updated_at": now,
         }})
-        fee = brand_commission(proposed)
+        fee = brand_commission(proposed, await db.users.find_one({"id": brand_id}, {"sales_discount_percent": 1}))
         await insert_deal_system_message(
             campaign,
             f"💬 {creator_name} proposed a new price: ₹{proposed:,.0f} (₹{proposed + fee:,.0f} incl. platform fee)."
@@ -5530,7 +5553,7 @@ async def decide_booking_price(campaign_id: str, data: BookingPriceDecision,
 
     old_total = to_float(campaign.get("amount_paid"))
     new_subtotal = to_float(campaign.get("proposed_amount"))
-    new_fee = brand_commission(new_subtotal)
+    new_fee = brand_commission(new_subtotal, current_user)
     new_total = round(new_subtotal + new_fee, 2)
     difference = round(new_total - old_total, 2)
 
@@ -6301,7 +6324,7 @@ async def get_business_settings_billing(current_user: dict = Depends(get_current
         "plan_name": billing.get("plan_name", "Pro"),
         # The platform fee actually charged on top of a deal is the live global
         # rate (see brand_commission()), so report that — not a stale stored copy.
-        "commission_rate": commission_percent(),
+        "commission_rate": sales.brand_fee_percent(current_user, commission_percent()),
         "next_billing_date": billing.get("next_billing_date"),
         "monthly_budget_used": monthly_budget_used,
         "monthly_budget_limit": billing.get("monthly_budget_limit", 0),
@@ -8552,7 +8575,7 @@ async def select_creator(campaign_id: str, creator_id: str, current_user: dict =
 
     escrow_id = str(uuid.uuid4())
     deal_amount = float(selected_bid['amount'])
-    brand_fee = 0 if campaign.get('selection_funded') else brand_commission(deal_amount)
+    brand_fee = 0 if campaign.get('selection_funded') else brand_commission(deal_amount, current_user)
     brand_total = round(deal_amount + brand_fee, 2)
 
     # The campaign budget was reserved on the wallet at post time — ONE slot's worth
@@ -8615,7 +8638,7 @@ async def select_creator(campaign_id: str, creator_id: str, current_user: dict =
         "creator_id": creator_id,
         "amount": deal_amount,
         "brand_commission_amount": brand_fee,
-        "brand_commission_percent": 0 if campaign.get('selection_funded') else commission_percent(),
+        "brand_commission_percent": 0 if campaign.get('selection_funded') else sales.brand_fee_percent(current_user, commission_percent()),
         "brand_charged": brand_total,
         "reserved_amount": slot_amount,
         "funded": funded,
@@ -9214,7 +9237,7 @@ async def enforce_brand_wallet_for_acceptance(card: dict) -> None:
     if amount <= 0:
         return
     # The brand must cover the deal value PLUS the brand-side platform commission.
-    required = round(amount + brand_commission(amount), 2)
+    required = round(amount + brand_commission(amount, brand), 2)
     balance = to_float(brand.get("balance"))
     if balance < required:
         shortfall = round(required - balance, 2)
@@ -9226,7 +9249,7 @@ async def enforce_brand_wallet_for_acceptance(card: dict) -> None:
         await notify_user(
             brand["id"],
             "Top up to confirm this deal",
-            f"A creator accepted your offer for ₹{int(amount)} (+₹{int(brand_commission(amount))} platform fee) but your wallet holds ₹{int(balance)}. Add ₹{int(shortfall)} within 24 hours to confirm the deal.",
+            f"A creator accepted your offer for ₹{int(amount)} (+₹{int(brand_commission(amount, brand))} platform fee) but your wallet holds ₹{int(balance)}. Add ₹{int(shortfall)} within 24 hours to confirm the deal.",
             link="/dashboard/business/wallet",
             context={'card': card},
         )
@@ -9307,7 +9330,7 @@ async def activate_deal_from_card(card: dict) -> Optional[dict]:
     escrow = await db.escrow.find_one({"campaign_id": campaign["id"]}, {"_id": 0})
     if not escrow:
         escrow_id = str(uuid.uuid4())
-        brand_fee = brand_commission(amount)
+        brand_fee = brand_commission(amount, brand)
         brand_total = round(float(amount) + brand_fee, 2)
         debit = await db.users.update_one(
             {"id": brand["id"], "balance": {"$gte": brand_total}},
@@ -9321,7 +9344,7 @@ async def activate_deal_from_card(card: dict) -> Optional[dict]:
             "creator_id": creator["id"],
             "amount": amount,
             "brand_commission_amount": brand_fee,
-            "brand_commission_percent": commission_percent(),
+            "brand_commission_percent": sales.brand_fee_percent(brand, commission_percent()),
             "brand_charged": brand_total,
             "status": "held",
             "wallet_funded": funded,
@@ -9414,7 +9437,8 @@ async def _countered_private_settlement(card: dict, campaign: dict) -> dict:
     """What the brand owes for the countered price, measured against what the brief
     already holds in reserve (the same arithmetic select_creator uses when hiring)."""
     amount = _accepted_offer_amount(card)
-    fee = brand_commission(amount)
+    brand = await db.users.find_one({"id": campaign.get("business_id")}, {"sales_discount_percent": 1})
+    fee = brand_commission(amount, brand)
     total = round(amount + fee, 2)
     reservation = await db.escrow.find_one({"campaign_id": campaign["id"], "status": "reserved"}, {"_id": 0})
     slot = 0.0
@@ -9504,7 +9528,7 @@ async def activate_countered_private_deal(card: dict, campaign: dict) -> Optiona
         "creator_id": creator["id"],
         "amount": amount,
         "brand_commission_amount": fee,
-        "brand_commission_percent": commission_percent(),
+        "brand_commission_percent": round(fee / amount * 100, 4) if amount else 0,
         "brand_charged": total,
         "reserved_amount": settlement["slot"] or total,
         "funded": funded,
@@ -11161,7 +11185,7 @@ async def release_scheduled_payout(escrow: dict) -> bool:
     await record_platform_revenue(
         campaign['id'], escrow.get('id'),
         deal_amount=gross,
-        brand_fee=float(escrow.get('brand_commission_amount') or brand_commission(gross)),
+        brand_fee=float(escrow['brand_commission_amount'] if escrow.get('brand_commission_amount') is not None else brand_commission(gross)),
         creator_fee=commission,
     )
     # Only the LAST hired creator's payout completes the campaign — marking it complete
@@ -14084,10 +14108,10 @@ BRAND_COMMISSION_PERCENT = 20
 CREATOR_COMMISSION_PERCENT = 20
 
 
-def brand_commission(amount) -> float:
+def brand_commission(amount, brand=None) -> float:
     """Platform fee added on top of the deal value when the brand funds.
     Rate comes from Admin → Settings → Commission rate."""
-    return round(float(amount or 0) * commission_percent() / 100, 2)
+    return round(float(amount or 0) * sales.brand_fee_percent(brand, commission_percent()) / 100, 2)
 
 
 def creator_commission(amount) -> float:
@@ -14104,7 +14128,7 @@ async def record_platform_revenue(campaign_id: str, escrow_id: str, *, deal_amou
         "campaign_id": campaign_id,
         "escrow_id": escrow_id,
         "deal_amount": round(float(deal_amount or 0), 2),
-        "brand_commission_percent": commission_percent(),
+        "brand_commission_percent": round(float(brand_fee) / float(deal_amount) * 100, 4) if deal_amount else 0,
         "creator_commission_percent": commission_percent(),
         "brand_fee": round(float(brand_fee or 0), 2),
         "creator_fee": round(float(creator_fee or 0), 2),
@@ -17325,13 +17349,14 @@ async def update_staff_permissions(data: PermissionUpdate, current_user: dict = 
 # founder's "Grant access" / role-change actions returned 404.
 # ============================================================================
 
-ADMIN_SUB_ROLES = ["founder", "ops_senior", "ops_regular", "finance", "sales"]
+ADMIN_SUB_ROLES = ["founder", "ops_senior", "ops_regular", "finance", "sales", "sales_manager"]
 ADMIN_ROLE_LABELS = {
     "founder": "Founder / Admin",
     "ops_senior": "Ops (Senior)",
     "ops_regular": "Operations Team",
     "finance": "Finance",
-    "sales": "Sales",
+    "sales": "Sales Executive",
+    "sales_manager": "Sales Manager",
 }
 FOUNDER_EMAIL = (os.environ.get("FOUNDER_EMAIL") or "admin@gmail.com").lower()
 
@@ -19292,6 +19317,8 @@ app.add_middleware(LiveUpdatesMiddleware, database=lambda: db)
 
 from support_tickets import make_support_router
 api_router.include_router(make_support_router(lambda: db, get_current_user, get_deal_context, notify_user, notify_admins))
+sales_router = sales.make_sales_router(lambda: db, get_current_user, notify_user, notify_admins, persist_file)
+api_router.include_router(sales_router)
 app.include_router(api_router)
 
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -19749,6 +19776,7 @@ DB_INDEXES = {
 async def ensure_indexes():
     """Run in the background at boot; one failed index must never stop the others or the app."""
     created = 0
+    await sales.ensure_sales_indexes(db)
     for collection, key, unique in [
         ('support_tickets', 'id', True), ('support_tickets', 'open_key', True),
         ('support_tickets', [('requester_id', 1), ('creation_request_id', 1)], True),
@@ -19810,6 +19838,11 @@ async def startup_initialization():
     # Seed categories
     await seed_categories()
 
+    global _sales_reminder_task
+    sales_task = _sales_reminder_task = asyncio.create_task(sales.sales_reminder_loop(lambda: db, sales_router.sales_alert))
+    _video_job_tasks.add(sales_task)
+    sales_task.add_done_callback(_video_job_tasks.discard)
+
     index_task = asyncio.create_task(ensure_indexes())
     _video_job_tasks.add(index_task)
     index_task.add_done_callback(_video_job_tasks.discard)
@@ -19836,7 +19869,7 @@ async def startup_initialization():
 async def shutdown_db_client():
     # Stop the reminder sweep before the DB handle goes away, so a mid-flight
     # pass cannot log spurious "closed client" errors on the way down.
-    for name in ("_onboarding_reminder_task", "_campaign_niche_email_task"):
+    for name in ("_onboarding_reminder_task", "_campaign_niche_email_task", "_sales_reminder_task"):
         task = globals().get(name)
         if task is not None:
             task.cancel()

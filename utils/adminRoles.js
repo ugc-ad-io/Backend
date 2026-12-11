@@ -13,14 +13,15 @@
  * matrix in src/utils/adminRoles.js for sidebar + button gating.
  */
 
-const ADMIN_ROLES = ['founder', 'ops_senior', 'ops_regular', 'finance', 'sales', 'custom'];
+const ADMIN_ROLES = ['founder', 'ops_senior', 'ops_regular', 'finance', 'sales', 'sales_manager', 'custom'];
 
 const ROLE_LABELS = {
   founder: 'Founder / Admin',
   ops_senior: 'Ops (Senior)',
   ops_regular: 'Operations Team',
   finance: 'Finance',
-  sales: 'Sales',
+  sales: 'Sales Executive',
+  sales_manager: 'Sales Manager',
   custom: 'Custom Admin'
 };
 
@@ -41,6 +42,7 @@ const DISPUTE_CAP = {
   ops_regular: 25000,
   finance: 0,
   sales: 0,
+  sales_manager: 0,
   custom: 25000
 };
 
@@ -62,6 +64,8 @@ const CAPS = {
     // Finance owns payout ranges + payment/notification gateway config.
     'edit_settings'
   ],
+  sales: ['manage_sales'],
+  sales_manager: ['manage_sales'],
   custom: [] // resolved from the user's own admin_caps
 };
 

@@ -5,6 +5,7 @@ import admin_caps
 def notification_capability(title='', link=None):
     value = f'{title} {link or ""}'.lower()
     for terms, cap in [
+        (('/admin/sales',), 'manage_sales'),
         (('support ticket', '/admin/support'), 'manage_support'),
         (('kyc',), 'manage_kyc'),
         (('gst',), 'manage_gst'),
@@ -36,6 +37,7 @@ def notification_scope(title=''):
 def notification_destination(notification):
     cap = notification.get('required_capability') or notification_capability(notification.get('title', ''), notification.get('link'))
     defaults = {
+        'manage_sales': '/dashboard/admin/sales',
         'manage_support': '/dashboard/admin/support', 'manage_briefs': '/dashboard/admin/campaigns',
         'manage_kyc': '/dashboard/admin/kyc', 'manage_gst': '/dashboard/admin/gst',
         'review_applications': '/dashboard/admin/applications', 'manage_shipping': '/dashboard/admin/shipping',

@@ -1,0 +1,980 @@
+"""Sales CRM, referral attribution and immutable recharge commissions.
+
+This module deliberately uses separate collections from creator payouts. Monetary
+entries are immutable; external-payment receipts and reversals are separate events.
+"""
+import asyncio
+import csv
+import io
+import logging
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Literal, Optional
+from urllib.parse import urlparse
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from fastapi.responses import Response
+from pydantic import BaseModel, Field, validator
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
+
+log = logging.getLogger(__name__)
+SALES_ROLES = ('sales', 'sales_manager')
+PIPELINE = ('submitted', 'contacted', 'demo_done', 'signed_up', 'approved', 'first_recharge', 'repeat_recharge')
+LOST_REASONS = ('No budget', 'Not interested', 'Timing', 'Using another provider', 'Unreachable', 'Other')
+DEFAULTS = {'commission_percent': 5.0, 'inactivity_days': 60, 'dormant_days': 30, 'low_wallet_amount': 2500.0}
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def money(value):
+    return float(Decimal(str(value or 0)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+
+
+def founder(user):
+    return user.get('role') == 'admin' and user.get('admin_role') in (None, 'founder')
+
+
+def manager(user):
+    return founder(user) or (user.get('role') == 'admin' and user.get('admin_role') == 'sales_manager')
+
+
+def allowed(user):
+    return founder(user) or (user.get('role') == 'admin' and user.get('admin_role') in SALES_ROLES)
+
+
+def name(user):
+    return user.get('full_name') or user.get('nickname') or user.get('email', 'Sales')
+
+
+def clean_date(value):
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).isoformat()
+    except (ValueError, TypeError):
+        raise ValueError('Enter a valid follow-up date')
+
+
+def identity(data):
+    website = (data.get('website') or '').strip().lower()
+    domain = (urlparse(website if '://' in website else 'https://' + website).hostname or '').removeprefix('www.')
+    email = (data.get('email') or '').strip().lower()
+    # A shared consumer email provider is never a brand identity.
+    email_domain = email.rsplit('@', 1)[-1] if '@' in email else ''
+    if email_domain in ('gmail.com', 'yahoo.com', 'outlook.com', 'hotmail.com', 'icloud.com'):
+        email_domain = ''
+    return {'website_domain': domain, 'email_domain': email_domain,
+            'phone_key': re.sub(r'\D', '', data.get('phone') or '')[-10:], 'email_key': email}
+
+
+class LeadInput(BaseModel):
+    brand_name: str = Field(min_length=1, max_length=160)
+    website: str = Field(default='', max_length=500)
+    contact_person: str = Field(default='', max_length=160)
+    designation: str = Field(default='', max_length=160)
+    email: str = Field(default='', max_length=254)
+    phone: str = Field(default='', max_length=40)
+    industry: str = Field(default='', max_length=100)
+    monthly_budget: float = Field(default=0, ge=0, le=1e10)
+    source: Literal['past_client', 'cold_outreach', 'referral', 'event'] = 'cold_outreach'
+    notes: str = Field(default='', max_length=5000)
+    next_follow_up: Optional[str] = None
+    request_id: str = Field(min_length=8, max_length=100, regex=r'^[A-Za-z0-9:_-]+$')
+    salesperson_id: Optional[str] = None
+
+    @validator('brand_name')
+    def brand_not_blank(cls, value):
+        if not value.strip():
+            raise ValueError('Enter a brand name')
+        return value.strip()
+
+    @validator('email')
+    def valid_email(cls, value):
+        if value and not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', value):
+            raise ValueError('Enter a valid contact email')
+        return value.strip().lower()
+
+    _date = validator('next_follow_up', allow_reuse=True)(clean_date)
+
+    class Config:
+        allow_inf_nan = False
+
+
+class LeadEdit(BaseModel):
+    status: Optional[Literal['submitted', 'contacted', 'demo_done', 'lost']] = None
+    lost_reason: Optional[str] = Field(default=None, max_length=300)
+    next_follow_up: Optional[str] = None
+    notes: Optional[str] = Field(default=None, max_length=5000)
+    _date = validator('next_follow_up', allow_reuse=True)(clean_date)
+
+
+class ActivityInput(BaseModel):
+    kind: Literal['note', 'call', 'email', 'whatsapp', 'meeting'] = 'note'
+    message: str = Field(min_length=1, max_length=5000)
+    next_follow_up: Optional[str] = None
+    request_id: str = Field(min_length=8, max_length=100, regex=r'^[A-Za-z0-9:_-]+$')
+    _date = validator('next_follow_up', allow_reuse=True)(clean_date)
+
+    @validator('message')
+    def nonempty(cls, value):
+        if not value.strip():
+            raise ValueError('Enter activity details')
+        return value.strip()
+
+
+class AssignmentInput(BaseModel):
+    salesperson_id: str = Field(min_length=1, max_length=100)
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class SettingsInput(BaseModel):
+    commission_percent: float = Field(ge=0, le=100)
+    dormant_days: int = Field(ge=1, le=365)
+    inactivity_days: int = Field(default=60, ge=1, le=365)
+    low_wallet_amount: float = Field(default=2500, ge=0, le=1e9)
+
+    class Config:
+        allow_inf_nan = False
+
+
+class CsvInput(BaseModel):
+    csv_text: str = Field(min_length=1, max_length=2_000_000)
+    request_id: str = Field(min_length=8, max_length=80, regex=r'^[A-Za-z0-9:_-]+$')
+
+
+class DiscountInput(BaseModel):
+    percent: float = Field(ge=0, le=100)
+    reason: str = Field(min_length=1, max_length=1000)
+
+    class Config:
+        allow_inf_nan = False
+
+
+class DecisionInput(BaseModel):
+    decision: Literal['approved', 'rejected']
+    notes: str = Field(default='', max_length=1000)
+
+
+class PaidInput(BaseModel):
+    reference: str = Field(min_length=1, max_length=200)
+    paid_date: str
+    _date = validator('paid_date', allow_reuse=True)(clean_date)
+
+    @validator('paid_date')
+    def required_date(cls, value):
+        if not value:
+            raise ValueError('Enter a payment date')
+        return value
+
+    @validator('reference')
+    def nonempty(cls, value):
+        if not value.strip():
+            raise ValueError('Enter a payment reference')
+        return value.strip()
+
+
+class TargetInput(BaseModel):
+    salesperson_id: str
+    month: str = Field(regex=r'^\d{4}-(0[1-9]|1[0-2])$')
+    amount: float = Field(ge=0, le=1e10)
+
+    class Config:
+        allow_inf_nan = False
+
+
+class AssetInput(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    kind: Literal['pitch_deck', 'pricing', 'demo_video', 'sample_campaign', 'email_template', 'whatsapp_template']
+    url: str = Field(default='', max_length=2000)
+    content: str = Field(default='', max_length=10000)
+
+    @validator('url')
+    def public_link(cls, value):
+        if value and not value.startswith(('https://', '/uploads/')):
+            raise ValueError('Use an HTTPS asset link or an uploaded file')
+        return value
+
+
+class DisputeInput(BaseModel):
+    lead_id: str
+    reason: str = Field(min_length=1, max_length=3000)
+
+
+class ResolutionInput(BaseModel):
+    notes: str = Field(min_length=1, max_length=3000)
+    salesperson_id: Optional[str] = None
+
+
+class CorrectionInput(BaseModel):
+    corrected_amount: float = Field(ge=0, le=1e10)
+    reason: str = Field(min_length=1, max_length=1000)
+
+    class Config:
+        allow_inf_nan = False
+
+
+async def settings(db):
+    doc = await db.sales_settings.find_one({'_id': 'global'}, {'_id': 0}) or {}
+    config = {**DEFAULTS, **doc}
+    rate = await db.sales_rates.find_one({}, sort=[('effective_at', -1)])
+    if rate:
+        config['commission_percent'] = rate['percent']
+    return config
+
+
+async def audit(db, actor, action, target='', before=None, after=None, reason=''):
+    await db.sales_audit.insert_one({'id': uuid.uuid4().hex, 'actor_id': actor['id'], 'actor_name': name(actor),
+        'action': action, 'target_id': target, 'before': before, 'after': after, 'reason': reason, 'created_at': now()})
+
+
+async def owner_ids(db, user):
+    if not allowed(user):
+        raise HTTPException(403, 'Sales access required')
+    if founder(user):
+        return None
+    if user.get('admin_role') == 'sales_manager':
+        team = await db.users.find({'role': 'admin', 'admin_role': 'sales', 'sales_manager_id': user['id']}, {'id': 1}).to_list(None)
+        return [user['id'], *[u['id'] for u in team]]
+    return [user['id']]
+
+
+async def scoped(db, user, field='salesperson_id'):
+    ids = await owner_ids(db, user)
+    return {} if ids is None else {field: {'$in': ids}}
+
+
+async def owned_lead(db, user, lead_id):
+    query = {'id': lead_id, **await scoped(db, user)}
+    lead = await db.sales_leads.find_one(query, {'_id': 0})
+    if not lead:
+        raise HTTPException(404, 'Lead not found')
+    return lead
+
+
+async def recipient(db, user, user_id):
+    row = await db.users.find_one({'id': user_id, 'role': 'admin', 'admin_role': {'$in': list(SALES_ROLES)}, 'banned': {'$ne': True}}, {'_id': 0})
+    if not row:
+        raise HTTPException(400, 'Choose an active salesperson')
+    ids = await owner_ids(db, user)
+    if ids is not None and user_id not in ids:
+        raise HTTPException(403, 'You can only assign within your team')
+    return row
+
+
+async def referral_fields(db, code, role):
+    """Called only before inserting a NEW brand. Login never changes attribution."""
+    if role != 'business' or not code:
+        return {}
+    owner = await db.users.find_one({'sales_referral_code': str(code).strip().upper(), 'role': 'admin',
+        'admin_role': {'$in': list(SALES_ROLES)}, 'banned': {'$ne': True}}, {'_id': 0})
+    if not owner:
+        raise HTTPException(400, 'This sales referral code is invalid or inactive')
+    stamp = now()
+    return {'salesperson_id': owner['id'], 'sales_referred_by': owner['id'], 'sales_referral_code_used': owner['sales_referral_code'],
+            'sales_assigned_at': stamp, 'sales_last_follow_up': stamp,
+            'sales_assignments': [{'salesperson_id': owner['id'], 'from_at': stamp, 'reason': 'Referral signup'}]}
+
+
+async def link_referral_brand(db, brand):
+    if not brand.get('salesperson_id') or brand.get('role') != 'business':
+        return
+    if await db.sales_leads.find_one({'brand_id': brand['id']}):
+        return
+    ident = identity({**(brand.get('profile') or {}), **brand})
+    clauses = [{k: v} for k, v in ident.items() if v]
+    existing = await db.sales_leads.find_one({'salesperson_id': brand['salesperson_id'], 'brand_id': {'$exists': False},
+        '$or': clauses}) if clauses else None
+    if existing:
+        await db.sales_leads.update_one({'id': existing['id'], 'brand_id': {'$exists': False}}, {'$set': {
+            'brand_id': brand['id'], 'status': 'signed_up', 'signed_up_at': brand['created_at'], 'updated_at': now()}})
+    else:
+        stamp = brand.get('sales_assigned_at') or now()
+        await db.sales_leads.update_one({'_id': 'referral:' + brand['id']}, {'$setOnInsert': {
+            'id': 'referral:' + brand['id'], 'brand_id': brand['id'], 'brand_name': (brand.get('profile') or {}).get('business_name') or name(brand),
+            'email': brand.get('email', ''), 'phone': brand.get('phone_full') or brand.get('phone', ''),
+            'website': (brand.get('profile') or {}).get('website', ''), **ident,
+            'salesperson_id': brand['salesperson_id'], 'source': 'referral', 'status': 'signed_up',
+            'signed_up_at': brand['created_at'], 'created_at': stamp, 'updated_at': stamp, 'last_activity_at': stamp,
+        }}, upsert=True)
+
+
+async def record_recharge(db, transaction):
+    """Idempotent on verified payment id, with rate/ownership evaluated at payment time.
+
+    Deterministic Mongo _id guarantees deduplication even before secondary indexes
+    are built. Replays repair interrupted inserts without using today's owner/rate.
+    """
+    if not transaction or transaction.get('purpose') != 'wallet_recharge' or transaction.get('status') != 'success' or not transaction.get('wallet_credited'):
+        return
+    brand = await db.users.find_one({'id': transaction['user_id'], 'role': 'business'}, {'_id': 0})
+    if not brand or brand.get('sales_demo'):
+        return
+    stamp = transaction.get('completed_at') or transaction.get('credited_at')
+    if not stamp:
+        return
+    history = [r for r in brand.get('sales_assignments', []) if r.get('from_at', '') <= stamp]
+    assignment = max(history, key=lambda r: r['from_at']) if history else None
+    if not assignment:
+        return
+    rate_row = await db.sales_rates.find_one({'effective_at': {'$lte': stamp}}, sort=[('effective_at', -1)])
+    rate = (rate_row or {}).get('percent', 5.0)
+    amount = money(transaction.get('amount'))
+    if amount <= 0:
+        return
+    entry_id = 'recharge:' + transaction['id']
+    entry = {'id': entry_id, 'kind': 'commission', 'brand_id': brand['id'],
+        'brand_name': (brand.get('profile') or {}).get('business_name') or name(brand),
+        'salesperson_id': assignment['salesperson_id'], 'transaction_id': transaction['id'],
+        'recharge_amount': amount, 'commission_percent': rate,
+        'commission_amount': money(Decimal(str(amount)) * Decimal(str(rate)) / 100),
+        'status': 'approved', 'created_at': stamp}
+    try:
+        await db.sales_commissions.update_one({'_id': entry_id}, {'$setOnInsert': entry}, upsert=True)
+    except DuplicateKeyError:
+        pass
+    await link_referral_brand(db, brand)
+
+
+def brand_fee_percent(brand, standard=20):
+    discount = max(0.0, min(100.0, float((brand or {}).get('sales_discount_percent') or 0)))
+    return round(float(standard) * (1 - discount / 100), 4)
+
+
+async def duplicates(db, data, user):
+    ident = identity(data)
+    clauses = [{k: v} for k, v in ident.items() if v]
+    rows = await db.sales_leads.find({'$or': clauses}, {'_id': 0, 'salesperson_id': 1, 'created_at': 1}).limit(10).to_list(10) if clauses else []
+    # Existing brands may predate the sales module, so check their original fields too.
+    brand_clauses = []
+    if ident['email_key']:
+        brand_clauses.append({'email': re.compile('^' + re.escape(ident['email_key']) + '$', re.I)})
+    if ident['email_domain']:
+        brand_clauses.append({'email': re.compile('@' + re.escape(ident['email_domain']) + '$', re.I)})
+    if ident['website_domain']:
+        host = re.escape(ident['website_domain'])
+        brand_clauses.append({'profile.website': re.compile(r'^(?:https?://)?(?:www\.)?' + host + r'(?:[/:?#]|$)', re.I)})
+    if ident['phone_key']:
+        brand_clauses.append({'phone': re.compile(re.escape(ident['phone_key']) + '$')})
+    if brand_clauses:
+        rows += await db.users.find({'role': 'business', '$or': brand_clauses}, {'salesperson_id': 1, 'created_at': 1}).limit(10).to_list(10)
+    warnings = []
+    for row in rows:
+        owner = await db.users.find_one({'id': row.get('salesperson_id')}, {'nickname': 1, 'full_name': 1}) or {}
+        warnings.append({'message': 'A matching lead or brand already exists', 'salesperson': name(owner) if owner else 'Unassigned', 'submitted_at': row.get('created_at')})
+    # Never return matching contact information or another person's private notes.
+    return warnings
+
+
+async def reassign(db, actor, lead, target, reason):
+    if not reason.strip():
+        raise HTTPException(400, 'Enter a reassignment reason')
+    previous = lead['salesperson_id']
+    if previous == target['id']:
+        return lead
+    stamp = now()
+    brand_id = lead.get('brand_id')
+    if brand_id:
+        result = await db.users.update_one({'id': brand_id, 'salesperson_id': previous}, {'$set': {
+            'salesperson_id': target['id'], 'sales_assigned_at': stamp, 'sales_last_follow_up': stamp},
+            '$push': {'sales_assignments': {'salesperson_id': target['id'], 'from_at': stamp, 'reason': reason, 'actor_id': actor['id']}}})
+        if not result.modified_count:
+            raise HTTPException(409, 'Brand ownership changed. Refresh and try again.')
+    result = await db.sales_leads.update_one({'id': lead['id'], 'salesperson_id': previous}, {'$set': {
+        'salesperson_id': target['id'], 'last_activity_at': stamp, 'updated_at': stamp}})
+    if not result.modified_count:
+        raise HTTPException(409, 'Lead ownership changed. Refresh and try again.')
+    if brand_id:
+        await db.sales_leads.update_many({'brand_id': brand_id, 'salesperson_id': previous}, {'$set': {'salesperson_id': target['id'], 'last_activity_at': stamp, 'updated_at': stamp}})
+    await audit(db, actor, 'reassigned', lead['id'], {'salesperson_id': previous}, {'salesperson_id': target['id'], 'brand_id': brand_id}, reason)
+    return await db.sales_leads.find_one({'id': lead['id']}, {'_id': 0})
+
+
+async def enrich_leads(db, rows):
+    brands = {b['id']: b for b in await db.users.find({'id': {'$in': [r.get('brand_id') for r in rows if r.get('brand_id')]}},
+        {'_id': 0, 'id': 1, 'approval_status': 1, 'balance': 1, 'sales_last_seen_at': 1, 'sales_last_follow_up': 1, 'sales_discount_percent': 1}).to_list(None)}
+    ids = list(brands)
+    campaigns = await db.campaigns.find({'business_id': {'$in': ids}}, {'_id': 0, 'business_id': 1, 'status': 1, 'bids': 1}).to_list(None) if ids else []
+    transactions = await db.payment_transactions.find({'user_id': {'$in': ids}, 'purpose': 'wallet_recharge', 'status': 'success', 'wallet_credited': True},
+        {'_id': 0, 'user_id': 1, 'amount': 1, 'completed_at': 1}).to_list(None) if ids else []
+    owners = {u['id']: name(u) for u in await db.users.find({'id': {'$in': list({r['salesperson_id'] for r in rows})}}, {'id': 1, 'nickname': 1, 'full_name': 1}).to_list(None)}
+    config = await settings(db)
+    for row in rows:
+        row['salesperson_name'] = owners.get(row['salesperson_id'], 'Sales')
+        b = brands.get(row.get('brand_id'))
+        if b:
+            tx = [t for t in transactions if t['user_id'] == b['id']]
+            bc = [c for c in campaigns if c['business_id'] == b['id']]
+            status = 'signed_up'
+            if b.get('approval_status') == 'approved':
+                status = 'approved'
+            if tx:
+                status = 'repeat_recharge' if len(tx) > 1 else 'first_recharge'
+            row.update(status=status, approval_status=b.get('approval_status'), wallet_balance=money(b.get('balance')),
+                campaign_count=len(bc), active_campaigns=sum(c.get('status') in ('active', 'in_progress') for c in bc),
+                bids_received=sum(len(c.get('bids') or []) for c in bc), recharge_count=len(tx),
+                recharge_value=money(sum(t.get('amount', 0) for t in tx)), last_recharge_at=max((t.get('completed_at', '') for t in tx), default=None),
+                first_recharge_at=min((t.get('completed_at', '') for t in tx), default=None),
+                last_seen_at=b.get('sales_last_seen_at'), discount_percent=b.get('sales_discount_percent', 0))
+            row['last_activity_at'] = max(row.get('last_activity_at') or row['created_at'], b.get('sales_last_follow_up') or '')
+        expiry = datetime.fromisoformat(row.get('last_activity_at') or row['created_at']) + timedelta(days=config['inactivity_days'])
+        row['inactivity_due_at'] = expiry.isoformat()
+        row['needs_reassignment'] = expiry <= datetime.now(timezone.utc)
+        row['follow_up_due'] = bool(row.get('next_follow_up') and row['next_follow_up'] <= now())
+    return rows
+
+
+async def ensure_sales_indexes(db):
+    for collection, keys, options in [
+        ('sales_leads', 'id', {'unique': True}),
+        ('sales_leads', [('salesperson_id', 1), ('created_at', -1)], {}),
+        ('sales_leads', 'brand_id', {}), ('sales_leads', 'email_domain', {}),
+        ('sales_leads', 'website_domain', {}), ('sales_leads', 'phone_key', {}),
+        ('sales_commissions', [('salesperson_id', 1), ('created_at', -1)], {}),
+        ('sales_commissions', 'transaction_id', {}),
+        ('sales_rates', 'effective_at', {}), ('sales_audit', [('target_id', 1), ('created_at', -1)], {}),
+        ('sales_activities', [('lead_id', 1), ('created_at', -1)], {}),
+        ('users', 'sales_referral_code', {'unique': True, 'sparse': True}),
+        ('users', [('sales_manager_id', 1), ('admin_role', 1)], {}),
+    ]:
+        try:
+            await db[collection].create_index(keys, **options)
+        except Exception:
+            log.exception('Could not create sales index %s.%s', collection, keys)
+
+
+def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_file=None):
+    router = APIRouter(prefix='/sales', tags=['sales'])
+
+    async def actor(user: dict = Depends(current_user)):
+        if not allowed(user):
+            raise HTTPException(403, 'Sales access required')
+        return user
+
+    async def leader(user: dict = Depends(actor)):
+        if not manager(user):
+            raise HTTPException(403, 'Sales Manager or Super Admin access required')
+        return user
+
+    async def super_admin(user: dict = Depends(actor)):
+        if not founder(user):
+            raise HTTPException(403, 'Only Super Admin can perform this action')
+        return user
+
+    async def alert(user_id, title, message, key):
+        db = get_db()
+        stamp = now()
+        result = await db.sales_alerts.update_one({'_id': key + ':' + user_id}, {'$setOnInsert': {
+            'id': key + ':' + user_id, 'user_id': user_id, 'title': title, 'message': message, 'created_at': stamp}}, upsert=True)
+        if result.upserted_id:
+            try:
+                await notify_user(user_id, title, message, link='/dashboard/admin/sales', notification_id='sales:' + key + ':' + user_id)
+            except Exception:
+                log.exception('Could not deliver sales notification')
+
+    @router.get('/workspace')
+    async def workspace(user: dict = Depends(actor)):
+        db = get_db()
+        query = await scoped(db, user)
+        leads = await db.sales_leads.find(query, {'_id': 0}).sort('created_at', -1).to_list(None)
+        await enrich_leads(db, leads)
+        ledger = await db.sales_commissions.find(await scoped(db, user), {'_id': 0}).sort('created_at', -1).to_list(None)
+        paid = {r['entry_id']: r for r in await db.sales_payments.find({'entry_id': {'$in': [e['id'] for e in ledger]}}, {'_id': 0}).to_list(None)}
+        for e in ledger:
+            e['status'] = 'paid' if e['id'] in paid else e.get('status', 'approved')
+            if e['id'] in paid:
+                e['payment'] = paid[e['id']]
+        members_query = {'role': 'admin', 'admin_role': {'$in': list(SALES_ROLES)}}
+        ids = await owner_ids(db, user)
+        if ids is not None:
+            members_query['id'] = {'$in': ids}
+        members = await db.users.find(members_query, {'_id': 0, 'id': 1, 'full_name': 1, 'nickname': 1, 'email': 1, 'admin_role': 1, 'sales_manager_id': 1, 'banned': 1}).to_list(None)
+        for m in members:
+            m['name'] = name(m)
+        referral_code = user.get('sales_referral_code')
+        if user.get('admin_role') in SALES_ROLES and not referral_code:
+            code = 'UGC' + uuid.uuid4().hex[:12].upper()
+            await db.users.update_one({'id': user['id'], 'sales_referral_code': {'$exists': False}}, {'$set': {'sales_referral_code': code}})
+            fresh = await db.users.find_one({'id': user['id']}, {'sales_referral_code': 1})
+            referral_code = fresh.get('sales_referral_code')
+        targets = await db.sales_targets.find(await scoped(db, user), {'_id': 0}).to_list(None)
+        assets = await db.sales_assets.find({'archived': {'$ne': True}}, {'_id': 0}).sort('created_at', -1).to_list(None)
+        discounts = await db.sales_discounts.find({'lead_id': {'$in': [r['id'] for r in leads]}}, {'_id': 0}).sort('created_at', -1).to_list(None)
+        disputes = await db.sales_disputes.find({'$or': [{'lead_id': {'$in': [r['id'] for r in leads]}}, {'opened_by': user['id']}]}, {'_id': 0}).sort('created_at', -1).to_list(None)
+        alerts = await db.sales_alerts.find({'user_id': user['id']}, {'_id': 0}).sort('created_at', -1).to_list(100)
+        config = await settings(db)
+        await audit(db, user, 'workspace.viewed', after={'lead_count': len(leads)})
+        return {'leads': leads, 'ledger': ledger, 'targets': targets, 'assets': assets, 'members': members,
+            'discounts': discounts, 'disputes': disputes, 'alerts': alerts, 'settings': config,
+            'referral_code': referral_code, 'can_manage': manager(user), 'is_super_admin': founder(user),
+            'pipeline': PIPELINE, 'lost_reasons': LOST_REASONS,
+            'earnings': {s: money(sum(e['commission_amount'] for e in ledger if e['status'] == s)) for s in ('pending', 'approved', 'paid')}}
+
+    @router.post('/leads')
+    async def create_lead(data: LeadInput, user: dict = Depends(actor)):
+        db = get_db()
+        # Founder uses the team import/assignment controls; cannot own sales earnings.
+        assigned = user['id']
+        if data.salesperson_id:
+            if not manager(user) and data.salesperson_id != user['id']:
+                raise HTTPException(403, 'You can only create your own leads')
+            assigned = (await recipient(db, user, data.salesperson_id))['id']
+        elif founder(user):
+            raise HTTPException(400, 'Choose a salesperson for this lead')
+        warnings = await duplicates(db, data.dict(), user)
+        stamp = now()
+        doc = {**data.dict(exclude={'request_id'}), **identity(data.dict()), 'id': user['id'] + ':' + data.request_id,
+            'salesperson_id': assigned, 'status': 'submitted', 'created_at': stamp, 'updated_at': stamp, 'last_activity_at': stamp}
+        result = await db.sales_leads.update_one({'_id': doc['id']}, {'$setOnInsert': doc}, upsert=True)
+        saved = await db.sales_leads.find_one({'_id': doc['id']}, {'_id': 0})
+        ids = await owner_ids(db, user)
+        if ids is not None and saved['salesperson_id'] not in ids:
+            raise HTTPException(409, 'This previously submitted lead has been reassigned')
+        if result.upserted_id:
+            await audit(db, user, 'lead.created', saved['id'])
+        return {'lead': saved, 'warnings': warnings}
+
+    @router.post('/duplicates')
+    async def check_duplicates(data: LeadInput, user: dict = Depends(actor)):
+        return await duplicates(get_db(), data.dict(), user)
+
+    @router.post('/import')
+    async def import_leads(data: CsvInput, user: dict = Depends(leader)):
+        db = get_db()
+        key = user['id'] + ':' + data.request_id
+        previous = await db.sales_imports.find_one({'_id': key})
+        if previous and previous.get('report'):
+            return previous['report']
+        ids = await owner_ids(db, user)
+        query = {'role': 'admin', 'admin_role': 'sales', 'banned': {'$ne': True}}
+        if ids is not None:
+            query['id'] = {'$in': ids}
+        team = await db.users.find(query, {'id': 1}).sort('id', 1).to_list(None)
+        if not team:
+            raise HTTPException(400, 'Add at least one active Sales Executive to your team first')
+        reader = csv.DictReader(io.StringIO(data.csv_text.lstrip('\ufeff')))
+        if not reader.fieldnames or 'brand_name' not in reader.fieldnames:
+            raise HTTPException(400, 'CSV needs a brand_name column')
+        report = {'imported': 0, 'rejected': [], 'warnings': []}
+        rows = list(reader)
+        if len(rows) > 1000:
+            raise HTTPException(400, 'Upload up to 1,000 rows at a time')
+        for i, row in enumerate(rows):
+            try:
+                clean = {k: v for k, v in row.items() if k in LeadInput.__fields__ and v not in (None, '')}
+                clean['request_id'] = f'{data.request_id}:{i}'
+                lead = LeadInput(**clean)
+            except (ValueError, TypeError) as exc:
+                report['rejected'].append({'row': i + 2, 'reason': str(exc)})
+                continue
+            row_key = key + ':' + str(i)
+            existing = await db.sales_leads.find_one({'_id': row_key})
+            if existing:
+                report['imported'] += 1
+                continue
+            counter = await db.sales_counters.find_one_and_update({'_id': 'roundrobin:' + user['id']}, {'$inc': {'value': 1}}, upsert=True, return_document=ReturnDocument.AFTER)
+            assigned = team[(counter['value'] - 1) % len(team)]['id']
+            stamp = now()
+            warnings = await duplicates(db, lead.dict(), user)
+            await db.sales_leads.update_one({'_id': row_key}, {'$setOnInsert': {
+                **lead.dict(exclude={'request_id'}), **identity(lead.dict()), 'id': row_key, 'salesperson_id': assigned,
+                'status': 'submitted', 'created_at': stamp, 'updated_at': stamp, 'last_activity_at': stamp}}, upsert=True)
+            report['imported'] += 1
+            if warnings:
+                report['warnings'].append({'row': i + 2, 'matches': warnings})
+        await db.sales_imports.update_one({'_id': key}, {'$set': {'report': report}}, upsert=True)
+        await audit(db, user, 'leads.imported', after={'imported': report['imported'], 'rejected': len(report['rejected'])})
+        return report
+
+    @router.get('/export')
+    async def export_leads(user: dict = Depends(actor)):
+        db = get_db()
+        rows = await db.sales_leads.find(await scoped(db, user), {'_id': 0}).to_list(None)
+        await enrich_leads(db, rows)
+        output = io.StringIO(newline='')
+        columns = ['brand_name', 'industry', 'source', 'status', 'contact_person', 'designation', 'email', 'phone', 'website', 'notes', 'monthly_budget']
+        writer = csv.DictWriter(output, fieldnames=columns)
+        writer.writeheader()
+        def safe(value):
+            text = str(value or '')
+            return "'" + text if text.lstrip().startswith(('=', '+', '-', '@', '\t', '\r')) else text
+        for row in rows:
+            # Allowlist public CRM metadata. No IDs, URLs with tokens, contact data,
+            # budgets, free text, phone suffixes or hidden spreadsheet columns.
+            writer.writerow({k: safe(row.get(k, '')) if k in ('brand_name', 'industry', 'source', 'status') else '[MASKED]' for k in columns})
+        await audit(db, user, 'leads.exported', after={'count': len(rows), 'masked': True})
+        return Response(output.getvalue(), media_type='text/csv', headers={'Content-Disposition': 'attachment; filename="sales-leads-masked.csv"'})
+
+    @router.get('/leads/{lead_id}')
+    async def detail(lead_id: str, user: dict = Depends(actor)):
+        db = get_db()
+        lead = await owned_lead(db, user, lead_id)
+        await enrich_leads(db, [lead])
+        activities = await db.sales_activities.find({'lead_id': lead_id}, {'_id': 0}).sort('created_at', -1).to_list(200)
+        await audit(db, user, 'lead.viewed', lead_id)
+        return {'lead': lead, 'activities': activities}
+
+    @router.patch('/leads/{lead_id}')
+    async def edit_lead(lead_id: str, data: LeadEdit, user: dict = Depends(actor)):
+        db = get_db()
+        lead = await owned_lead(db, user, lead_id)
+        fields = data.dict(exclude_unset=True)
+        if 'status' in fields and lead.get('brand_id'):
+            raise HTTPException(400, 'Signed-up brand stages update automatically')
+        if 'status' in fields and fields['status'] is None:
+            raise HTTPException(400, 'Choose a lead stage')
+        if fields.get('status') == 'lost' and not (fields.get('lost_reason') or '').strip():
+            raise HTTPException(400, 'Choose a lost reason')
+        stamp = now()
+        fields.update(updated_at=stamp, last_activity_at=stamp)
+        await db.sales_leads.update_one({'id': lead_id, 'salesperson_id': lead['salesperson_id']}, {'$set': fields})
+        if lead.get('brand_id'):
+            await db.users.update_one({'id': lead['brand_id'], 'salesperson_id': lead['salesperson_id']}, {'$set': {'sales_last_follow_up': stamp}})
+        await audit(db, user, 'lead.edited', lead_id, {k: lead.get(k) for k in fields}, fields)
+        return {'success': True}
+
+    @router.post('/leads/{lead_id}/activities')
+    async def activity(lead_id: str, data: ActivityInput, user: dict = Depends(actor)):
+        db = get_db()
+        lead = await owned_lead(db, user, lead_id)
+        stamp = now()
+        key = user['id'] + ':' + data.request_id
+        await db.sales_activities.update_one({'_id': key}, {'$setOnInsert': {
+            'id': key, 'lead_id': lead_id, 'kind': data.kind, 'message': data.message,
+            'author_id': user['id'], 'author_name': name(user), 'created_at': stamp}}, upsert=True)
+        saved = await db.sales_activities.find_one({'_id': key})
+        if saved['lead_id'] != lead_id:
+            raise HTTPException(409, 'Activity request belongs to a different lead')
+        changes = {'last_activity_at': saved['created_at'], 'updated_at': stamp}
+        if data.next_follow_up:
+            changes['next_follow_up'] = data.next_follow_up
+        await db.sales_leads.update_one({'id': lead_id, 'salesperson_id': lead['salesperson_id']}, {'$max': {'last_activity_at': changes.pop('last_activity_at')}, '$set': changes})
+        if lead.get('brand_id'):
+            await db.users.update_one({'id': lead['brand_id'], 'salesperson_id': lead['salesperson_id']}, {'$max': {'sales_last_follow_up': saved['created_at']}})
+        await audit(db, user, 'activity.logged', lead_id, after={'activity_id': key})
+        return {'success': True}
+
+    @router.post('/leads/{lead_id}/assign')
+    async def assign(lead_id: str, data: AssignmentInput, user: dict = Depends(leader)):
+        db = get_db()
+        lead = await owned_lead(db, user, lead_id)
+        target = await recipient(db, user, data.salesperson_id)
+        return await reassign(db, user, lead, target, data.reason)
+
+    @router.put('/team/{salesperson_id}')
+    async def set_team(salesperson_id: str, data: AssignmentInput, user: dict = Depends(super_admin)):
+        db = get_db()
+        employee = await db.users.find_one({'id': salesperson_id, 'role': 'admin', 'admin_role': 'sales'})
+        boss = await db.users.find_one({'id': data.salesperson_id, 'role': 'admin', 'admin_role': 'sales_manager', 'banned': {'$ne': True}})
+        if not employee or not boss:
+            raise HTTPException(400, 'Choose an executive and a sales manager')
+        await db.users.update_one({'id': salesperson_id}, {'$set': {'sales_manager_id': boss['id']}})
+        await audit(db, user, 'team.changed', salesperson_id, {'sales_manager_id': employee.get('sales_manager_id')}, {'sales_manager_id': boss['id']}, data.reason)
+        return {'success': True}
+
+    @router.put('/settings')
+    async def save_settings(data: SettingsInput, user: dict = Depends(super_admin)):
+        db = get_db()
+        before = await settings(db)
+        stamp = now()
+        # Rates are versioned, so backfilled/retried payment events get the rate in
+        # force at the payment timestamp rather than the most recently configured rate.
+        await db.sales_rates.insert_one({'percent': data.commission_percent, 'effective_at': stamp, 'actor_id': user['id']})
+        await db.sales_settings.update_one({'_id': 'global'}, {'$set': {**data.dict(), 'updated_at': stamp}}, upsert=True)
+        await audit(db, user, 'settings.changed', 'global', before, data.dict())
+        return await settings(db)
+
+    @router.post('/leads/{lead_id}/priority-review')
+    async def priority_review(lead_id: str, user: dict = Depends(actor)):
+        db = get_db()
+        lead = await owned_lead(db, user, lead_id)
+        if not lead.get('brand_id'):
+            raise HTTPException(400, 'The brand must sign up first')
+        brand = await db.users.find_one({'id': lead['brand_id']}) or {}
+        if brand.get('approval_status') == 'approved':
+            raise HTTPException(400, 'This brand is already approved')
+        result = await db.users.update_one({'id': brand['id'], 'sales_priority_review': {'$ne': True}}, {'$set': {'sales_priority_review': True, 'sales_priority_requested_at': now()}})
+        if result.modified_count:
+            await notify_admins('Brand priority approval requested', f"{name(user)} requested priority review for {lead['brand_name']}.", link='/dashboard/admin/applications', capability='review_applications', scope='business')
+        await audit(db, user, 'brand.priority_requested', lead_id)
+        return {'success': True}
+
+    @router.post('/leads/{lead_id}/discounts')
+    async def request_discount(lead_id: str, data: DiscountInput, user: dict = Depends(actor)):
+        db = get_db()
+        lead = await owned_lead(db, user, lead_id)
+        if not lead.get('brand_id'):
+            raise HTTPException(400, 'The brand must sign up first')
+        doc = {'id': uuid.uuid4().hex, 'lead_id': lead_id, 'brand_id': lead['brand_id'], 'salesperson_id': lead['salesperson_id'],
+            'requested_by': user['id'], **data.dict(), 'status': 'pending', 'created_at': now()}
+        await db.sales_discounts.insert_one(dict(doc))
+        founders = await db.users.find({'role': 'admin', '$or': [{'admin_role': 'founder'}, {'admin_role': None}]}, {'id': 1}).to_list(None)
+        for admin in founders:
+            await alert(admin['id'], 'Sales discount approval', f"{name(user)} requested {data.percent}% off UGCAD's fee for {lead['brand_name']}.", 'discount:' + doc['id'])
+        await audit(db, user, 'discount.requested', lead_id, after={'request_id': doc['id'], 'percent': data.percent})
+        return doc
+
+    @router.post('/discounts/{discount_id}/decision')
+    async def decide_discount(discount_id: str, data: DecisionInput, user: dict = Depends(super_admin)):
+        db = get_db()
+        doc = await db.sales_discounts.find_one_and_update({'id': discount_id, 'status': 'pending'}, {'$set': {
+            'status': data.decision, 'decision_notes': data.notes, 'decided_by': user['id'], 'decided_at': now()}}, return_document=ReturnDocument.AFTER)
+        if not doc:
+            raise HTTPException(409, 'Discount request is missing or already decided')
+        if data.decision == 'approved':
+            await db.users.update_one({'id': doc['brand_id']}, {'$set': {'sales_discount_percent': doc['percent'], 'sales_discount_approved_by': user['id']}})
+        await audit(db, user, 'discount.' + data.decision, doc['brand_id'], after={'percent': doc['percent'], 'request_id': discount_id}, reason=data.notes)
+        await alert(doc['requested_by'], 'Discount ' + data.decision, f"Your {doc['percent']}% platform commission discount request was {data.decision}.", 'discount-decision:' + discount_id)
+        return {'success': True}
+
+    @router.post('/commissions/{entry_id}/paid')
+    async def mark_paid(entry_id: str, data: PaidInput, user: dict = Depends(leader)):
+        db = get_db()
+        entry = await db.sales_commissions.find_one({'id': entry_id, **await scoped(db, user)}, {'_id': 0})
+        if not entry or entry['commission_amount'] == 0:
+            raise HTTPException(404, 'Commission not found')
+        stamp = now()
+        india = timezone(timedelta(hours=5, minutes=30))
+        if datetime.fromisoformat(data.paid_date).astimezone(india).date() > datetime.now(india).date():
+            raise HTTPException(400, 'Payment date cannot be in the future')
+        result = await db.sales_payments.update_one({'_id': entry_id}, {'$setOnInsert': {
+            'entry_id': entry_id, 'salesperson_id': entry['salesperson_id'], 'amount': entry['commission_amount'],
+            'reference': data.reference, 'paid_date': data.paid_date, 'actor_id': user['id'], 'created_at': stamp}}, upsert=True)
+        if result.upserted_id:
+            await audit(db, user, 'commission.paid', entry_id, after={'reference': data.reference, 'paid_date': data.paid_date, 'amount': entry['commission_amount']})
+        return {'success': True, 'already_paid': not bool(result.upserted_id)}
+
+    @router.put('/targets')
+    async def set_target(data: TargetInput, user: dict = Depends(leader)):
+        db = get_db()
+        await recipient(db, user, data.salesperson_id)
+        key = data.salesperson_id + ':' + data.month
+        before = await db.sales_targets.find_one({'_id': key}, {'_id': 0})
+        await db.sales_targets.update_one({'_id': key}, {'$set': {**data.dict(), 'updated_at': now(), 'set_by': user['id']}}, upsert=True)
+        await audit(db, user, 'target.changed', key, before, data.dict())
+        return {'success': True}
+
+    @router.post('/commissions/{entry_id}/correction')
+    async def correct_commission(entry_id: str, data: CorrectionInput, user: dict = Depends(super_admin)):
+        db = get_db()
+        entry = await db.sales_commissions.find_one({'id': entry_id, 'kind': 'commission'}, {'_id': 0})
+        if not entry:
+            raise HTTPException(404, 'Original commission not found')
+        # A deterministic reversal ID makes correction requests retry-safe. Neither
+        # the original earning nor its payment receipt is edited or deleted.
+        key = 'correction:' + entry_id
+        existing = await db.sales_commissions.find_one({'_id': key})
+        amount = money(data.corrected_amount)
+        if existing and existing.get('corrected_amount') != amount:
+            raise HTTPException(409, 'This entry has already been corrected')
+        doc = {**entry, 'id': key, 'kind': 'correction', 'original_entry_id': entry_id,
+            'recharge_amount': 0, 'commission_amount': money(amount - entry['commission_amount']),
+            'corrected_amount': amount, 'status': 'approved', 'reason': data.reason,
+            'actor_id': user['id'], 'created_at': now()}
+        result = await db.sales_commissions.update_one({'_id': key}, {'$setOnInsert': doc}, upsert=True)
+        saved = await db.sales_commissions.find_one({'_id': key})
+        if saved.get('corrected_amount') != amount:
+            raise HTTPException(409, 'This entry has already been corrected to another amount')
+        if result.upserted_id:
+            await audit(db, user, 'commission.corrected', entry_id, {'amount': entry['commission_amount']}, {'amount': amount, 'adjustment': doc['commission_amount']}, data.reason)
+        return {'success': True}
+
+    @router.get('/analytics')
+    async def analytics(period: Literal['weekly', 'monthly', 'quarterly'] = 'monthly', user: dict = Depends(leader)):
+        db = get_db()
+        stamp = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=5, minutes=30)))
+        start = stamp.replace(hour=0, minute=0, second=0, microsecond=0)
+        if period == 'weekly':
+            start -= timedelta(days=stamp.weekday())
+        elif period == 'quarterly':
+            start = start.replace(month=((stamp.month - 1) // 3) * 3 + 1, day=1)
+        else:
+            start = start.replace(day=1)
+        entries = await db.sales_commissions.find({**await scoped(db, user), 'created_at': {'$gte': start.astimezone(timezone.utc).isoformat()}}, {'_id': 0}).to_list(None)
+        leads = await db.sales_leads.find(await scoped(db, user), {'_id': 0}).to_list(None)
+        await enrich_leads(db, leads)
+        ranking = {}
+        for row in entries:
+            person = ranking.setdefault(row['salesperson_id'], {'salesperson_id': row['salesperson_id'], 'recharge_value': 0, 'recharge_count': 0, 'commission': 0})
+            person['recharge_value'] = money(person['recharge_value'] + row['recharge_amount'])
+            person['recharge_count'] += int(row.get('kind') == 'commission')
+            person['commission'] = money(person['commission'] + row['commission_amount'])
+        for person in ranking.values():
+            person['name'] = name(await db.users.find_one({'id': person['salesperson_id']}) or {})
+            # Managers do not see UGCAD's margin, revenue or acquisition costs.
+            if not founder(user):
+                person.pop('commission')
+        funnel = {s: sum(1 for lead in leads if lead['status'] in PIPELINE and PIPELINE.index(lead['status']) >= PIPELINE.index(s)) for s in PIPELINE}
+        sources = {}
+        elapsed = []
+        for lead in leads:
+            source = sources.setdefault(lead.get('source', 'unknown'), {'leads': 0, 'converted': 0})
+            source['leads'] += 1
+            if lead.get('recharge_count', 0):
+                source['converted'] += 1
+                if lead.get('first_recharge_at'):
+                    elapsed.append(max(0, (datetime.fromisoformat(lead['first_recharge_at']) - datetime.fromisoformat(lead['created_at'])).total_seconds() / 86400))
+        result = {'period': period, 'leaderboard': sorted(ranking.values(), key=lambda r: -r['recharge_value']),
+            'funnel': funnel, 'sources': sources, 'average_lead_to_recharge_days': round(sum(elapsed) / len(elapsed), 1) if elapsed else None}
+        if founder(user):
+            acquired = len({e['brand_id'] for e in entries})
+            result['sales_commission_cost'] = money(sum(e['commission_amount'] for e in entries))
+            result['commission_cost_per_recharging_brand'] = money(result['sales_commission_cost'] / acquired) if acquired else 0
+            # This is commission-based acquisition cost; no marketing-cost data is invented.
+        await audit(db, user, 'analytics.viewed', after={'period': period})
+        return result
+
+    @router.post('/assets')
+    async def asset(data: AssetInput, user: dict = Depends(leader)):
+        db = get_db()
+        if not data.url and not data.content.strip():
+            raise HTTPException(400, 'Add a file link or template content')
+        doc = {'id': uuid.uuid4().hex, **data.dict(), 'created_by': user['id'], 'created_at': now()}
+        await db.sales_assets.insert_one(dict(doc))
+        await audit(db, user, 'asset.created', doc['id'])
+        return doc
+
+    @router.post('/assets/upload')
+    async def upload_asset(file: UploadFile = File(...), user: dict = Depends(leader)):
+        if persist_file is None:
+            raise HTTPException(503, 'File storage unavailable')
+        suffix = Path(file.filename or '').suffix.lower()
+        if suffix not in ('.pdf', '.ppt', '.pptx', '.docx', '.png', '.jpg', '.jpeg', '.mp4', '.webm'):
+            raise HTTPException(400, 'Upload a PDF, presentation, document, image or video')
+        content = await file.read(25 * 1024 * 1024 + 1)
+        if not content or len(content) > 25 * 1024 * 1024:
+            raise HTTPException(400, 'Upload a file smaller than 25 MB')
+        filename = uuid.uuid4().hex + suffix
+        directory = Path(__file__).parent / 'uploads' / 'sales'
+        directory.mkdir(parents=True, exist_ok=True)
+        url = await asyncio.to_thread(persist_file, content, filename,
+            kind='video' if suffix in ('.mp4', '.webm') else 'other', local_dir=directory,
+            public_path='/uploads/sales/' + filename, cloud_folder='ugcad/sales')
+        await audit(get_db(), user, 'asset.uploaded', after={'filename': filename})
+        return {'url': url}
+
+    @router.delete('/assets/{asset_id}')
+    async def archive_asset(asset_id: str, user: dict = Depends(leader)):
+        db = get_db()
+        await db.sales_assets.update_one({'id': asset_id}, {'$set': {'archived': True}})
+        await audit(db, user, 'asset.archived', asset_id)
+        return {'success': True}
+
+    @router.post('/disputes')
+    async def dispute(data: DisputeInput, user: dict = Depends(actor)):
+        db = get_db()
+        # A salesperson may contest an inaccessible lead without learning its data.
+        # Managers can only read/resolve disputes for leads currently in their team.
+        if not await db.sales_leads.find_one({'id': data.lead_id}):
+            raise HTTPException(404, 'Lead not found')
+        doc = {'id': uuid.uuid4().hex, **data.dict(), 'opened_by': user['id'], 'status': 'open', 'created_at': now()}
+        await db.sales_disputes.insert_one(dict(doc))
+        await audit(db, user, 'dispute.opened', data.lead_id)
+        return doc
+
+    @router.post('/disputes/{dispute_id}/resolve')
+    async def resolve_dispute(dispute_id: str, data: ResolutionInput, user: dict = Depends(leader)):
+        db = get_db()
+        doc = await db.sales_disputes.find_one({'id': dispute_id, 'status': 'open'})
+        if not doc:
+            raise HTTPException(409, 'Dispute is missing or already resolved')
+        lead = await owned_lead(db, user, doc['lead_id'])
+        if data.salesperson_id:
+            target = await recipient(db, user, data.salesperson_id)
+            await reassign(db, user, lead, target, data.notes)
+        await db.sales_disputes.update_one({'id': dispute_id, 'status': 'open'}, {'$set': {'status': 'resolved', 'resolution_notes': data.notes, 'decided_by': user['id'], 'resolved_at': now()}})
+        await audit(db, user, 'dispute.resolved', doc['lead_id'], after={'dispute_id': dispute_id}, reason=data.notes)
+        return {'success': True}
+
+    @router.get('/audit')
+    async def audit_log(user: dict = Depends(leader)):
+        db = get_db()
+        if founder(user):
+            query = {}
+        else:
+            leads = await db.sales_leads.find(await scoped(db, user), {'id': 1}).to_list(None)
+            query = {'$or': [{'actor_id': {'$in': await owner_ids(db, user)}}, {'target_id': {'$in': [r['id'] for r in leads]}}]}
+        return await db.sales_audit.find(query, {'_id': 0}).sort('created_at', -1).to_list(500)
+
+    DEMO = {'brand_name': 'Demo Studio', 'wallet_balance': 10000, 'campaigns': [
+        {'id': 'demo-campaign', 'title': 'Summer skincare launch', 'status': 'active', 'bids': 4}],
+        'approval_status': 'approved', 'recharges': 1, 'is_demo': True}
+
+    @router.get('/demo')
+    async def demo(user: dict = Depends(actor)):
+        db = get_db()
+        await db.sales_demo.update_one({'_id': 'shared-brand'}, {'$setOnInsert': DEMO}, upsert=True)
+        return await db.sales_demo.find_one({'_id': 'shared-brand'}, {'_id': 0})
+
+    @router.post('/demo/{action}')
+    async def demo_action(action: Literal['recharge', 'campaign', 'reset'], user: dict = Depends(actor)):
+        db = get_db()
+        await demo(user)
+        if action == 'reset':
+            await db.sales_demo.update_one({'_id': 'shared-brand'}, {'$set': DEMO})
+        elif action == 'recharge':
+            await db.sales_demo.update_one({'_id': 'shared-brand'}, {'$inc': {'wallet_balance': 5000, 'recharges': 1}})
+        else:
+            await db.sales_demo.update_one({'_id': 'shared-brand'}, {'$push': {'campaigns': {'id': uuid.uuid4().hex, 'title': 'Demo product campaign', 'status': 'draft', 'bids': 0}}})
+        return await db.sales_demo.find_one({'_id': 'shared-brand'}, {'_id': 0})
+
+    router.sales_alert = alert
+    return router
+
+
+async def sweep_sales(db, alert):
+    """Hourly durable reminders. Never automatically reassigns anyone's brands."""
+    config = await settings(db)
+    # Recover referral lead creation if signup was interrupted after the user insert.
+    async for brand in db.users.find({'role': 'business', 'salesperson_id': {'$exists': True}}):
+        await link_referral_brand(db, brand)
+    rows = await db.sales_leads.find({}, {'_id': 0}).to_list(None)
+    await enrich_leads(db, rows)
+    admins = await db.users.find({'role': 'admin', '$or': [{'admin_role': 'founder'}, {'admin_role': None}]}, {'id': 1}).to_list(None)
+    for lead in rows:
+        if lead['status'] == 'lost':
+            continue
+        owner = await db.users.find_one({'id': lead['salesperson_id']}) or {}
+        baseline = lead.get('last_activity_at') or lead['created_at']
+        if lead['needs_reassignment']:
+            recipients = {a['id'] for a in admins}
+            if owner.get('sales_manager_id'):
+                recipients.add(owner['sales_manager_id'])
+            for uid in recipients:
+                await alert(uid, 'Sales inactivity: reassignment needed', f"{lead['brand_name']} has had no sales follow-up for {config['inactivity_days']} days. Choose whether to reassign.", f"inactive:{lead['id']}:{baseline}")
+        elif lead['inactivity_due_at'] <= (datetime.now(timezone.utc) + timedelta(days=7)).isoformat():
+            await alert(lead['salesperson_id'], 'Sales follow-up window expiring', lead['brand_name'] + ' needs a follow-up within 7 days.', f"expiring:{lead['id']}:{baseline}")
+        if lead.get('follow_up_due'):
+            await alert(lead['salesperson_id'], 'Sales follow-up due', 'Follow up with ' + lead['brand_name'], f"followup:{lead['id']}:{lead['next_follow_up']}")
+        if lead.get('brand_id'):
+            recharge_baseline = lead.get('last_recharge_at') or lead.get('signed_up_at') or lead['created_at']
+            if recharge_baseline <= (datetime.now(timezone.utc) - timedelta(days=config['dormant_days'])).isoformat():
+                await alert(lead['salesperson_id'], 'Dormant brand', f"{lead['brand_name']} has not recharged in {config['dormant_days']} days.", f"dormant:{lead['id']}:{recharge_baseline}")
+            if lead.get('wallet_balance', 0) < config['low_wallet_amount']:
+                await alert(lead['salesperson_id'], 'Low brand wallet balance', lead['brand_name'] + ' may need a recharge.', f"low-wallet:{lead['id']}:{lead.get('last_recharge_at') or 'new'}")
+            state = str(lead.get('approval_status'))
+            await alert(lead['salesperson_id'], 'Brand approval status', f"{lead['brand_name']}: {state}", f"approval:{lead['id']}:{state}")
+            if lead.get('bids_received'):
+                await alert(lead['salesperson_id'], 'New creator bids for your brand', f"{lead['brand_name']} has received {lead['bids_received']} creator bids.", f"bids:{lead['id']}:{lead['bids_received']}")
+    # Repairs the commission insert if a process died between wallet credit and
+    # ledger creation. No historic, non-referral brand is attributed retroactively.
+    async for transaction in db.payment_transactions.find({'purpose': 'wallet_recharge', 'status': 'success', 'wallet_credited': True}):
+        if not await db.sales_commissions.find_one({'_id': 'recharge:' + transaction['id']}):
+            await record_recharge(db, transaction)
+
+
+async def sales_reminder_loop(get_db, alert):
+    while True:
+        try:
+            await sweep_sales(get_db(), alert)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception('Sales reminder sweep failed; retrying next hour')
+        await asyncio.sleep(3600)
