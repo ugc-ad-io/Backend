@@ -57,6 +57,7 @@ from campaign_helpers import (
 import admin_caps
 from portfolio_helpers import creator_portfolio
 from review_helpers import received_review_query, review_summary
+from notification_context import enrich_notification_context
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -1722,7 +1723,7 @@ async def _email_category_allowed(user: dict, category: Optional[str]) -> bool:
     return True
 
 
-async def notify_user(user_id: str, title: str, message: str, link: Optional[str] = None, ntype: str = "info", email: bool = False, critical: bool = False, category: Optional[str] = None, email_subject: Optional[str] = None, email_html: Optional[str] = None, notification_id: Optional[str] = None):
+async def notify_user(user_id: str, title: str, message: str, link: Optional[str] = None, ntype: str = "info", email: bool = False, critical: bool = False, category: Optional[str] = None, email_subject: Optional[str] = None, email_html: Optional[str] = None, notification_id: Optional[str] = None, context: Optional[dict] = None):
     """Send an in-app notification to a single user. Set email=True to ALSO send an
     email (best-effort - a mail failure never breaks the in-app notification/action).
     Set critical=True for SLA/security emails that must bypass quiet hours + prefs.
@@ -1741,6 +1742,11 @@ async def notify_user(user_id: str, title: str, message: str, link: Optional[str
         "created_at": now_iso(),
         "created_by": "system",
     }
+    notification['_context'] = context or {}
+    await enrich_notification_context(db, [notification])
+    message = notification['message']
+    if email_html is not None and notification.get('context_label'):
+        email_html += '<br><br>' + html.escape(notification['context_label'])
     if notification_id:
         result = await db.in_app_notifications.update_one(
             {"id": notification_id}, {"$setOnInsert": notification}, upsert=True)
@@ -1761,8 +1767,8 @@ async def notify_user(user_id: str, title: str, message: str, link: Optional[str
             addr = (u or {}).get("email")
             if addr:
                 subject = email_subject or title
-                html = _notification_email_html(subject, email_html if email_html is not None else message, link, first_name_of(u, fallback=""))
-                res = await send_email(addr, subject, html, message)
+                email_document = _notification_email_html(subject, email_html if email_html is not None else message, link, first_name_of(u, fallback=""))
+                res = await send_email(addr, subject, email_document, message)
                 # Never let a dropped email be invisible. A bare `except: pass` here is how
                 # "emails aren't coming" stayed unnoticed while prod had no RESEND_API_KEY.
                 if isinstance(res, dict) and (res.get("skipped") or res.get("error")):
@@ -1890,7 +1896,12 @@ async def notify_event(user_id: str, event: str, ctx: Optional[dict] = None, **k
     body = o.get("email_body") or o.get("message") or ev["message"]
     email_html = _fill(body, ctx, esc=True).replace("\n", "<br>")
     send_mail = o["email_enabled"] if "email_enabled" in o else ev["email"]
-    await notify_user(user_id, title, message, email=kw.pop("email", send_mail), email_subject=subject, email_html=email_html, **kw)
+    context = dict(kw.pop('context', None) or {})
+    if ctx.get('title'):
+        context.setdefault('campaign_title', ctx['title'])
+    if ctx.get('creator_name'):
+        context.setdefault('creator_name', ctx['creator_name'])
+    await notify_user(user_id, title, message, email=kw.pop("email", send_mail), email_subject=subject, email_html=email_html, context=context, **kw)
 
 
 async def enforce_suspension(user: dict, allow_restricted: bool = False):
@@ -5312,12 +5323,14 @@ async def checkout_brief(data: CheckoutBriefCreate,
         {"brand_name": brand_name, "title": title, "amount": f"{q['subtotal']:,.0f}"},
         link="/my-deals?tab=requested",
         ntype="info",
+        context={'campaign': campaign_doc, 'creator_id': data.creator_id},
     )
     await notify_event(
         current_user["id"], "escrow_held",
         {"amount": f"{total:,.0f}", "title": title, "creator_name": creator_name},
         link="/dashboard/business/wallet",
         ntype="success",
+        context={'campaign': campaign_doc, 'creator_id': data.creator_id},
     )
 
     updated = await db.users.find_one({"id": current_user["id"]}, {"_id": 0, "balance": 1})
@@ -5396,7 +5409,7 @@ async def respond_to_booking(campaign_id: str, data: BookingRespond,
         await insert_deal_system_message(campaign, f"✅ {creator_name} accepted the booking. The brand can now send the brief.", creator_id=campaign.get("selected_creator"))
         await notify_user(brand_id, "Booking accepted - send your brief",
                           f"{creator_name} accepted '{title}'. Send them the brief to start the work.",
-                          link="/dashboard/business/all-campaigns", ntype="success")
+                          link="/dashboard/business/all-campaigns", ntype="success", context={'campaign': campaign, 'creator_id': current_user['id']})
         await notify_confirm_delivery_address(campaign, current_user["id"])
         return {"booking_status": "accepted"}
 
@@ -5413,7 +5426,7 @@ async def respond_to_booking(campaign_id: str, data: BookingRespond,
         await notify_event(brand_id, "booking_declined",
                            {"creator_name": creator_name, "title": title, "amount": f"{refunded:,.0f}",
                             "reason_note": f" Reason: {data.message}" if data.message else ""},
-                           link="/dashboard/business/wallet", ntype="warning", category="payments")
+                           link="/dashboard/business/wallet", ntype="warning", category="payments", context={'campaign': campaign, 'creator_id': current_user['id']})
         return {"booking_status": "declined", "refunded": refunded}
 
     if data.action == "revise":
@@ -5435,7 +5448,7 @@ async def respond_to_booking(campaign_id: str, data: BookingRespond,
         )
         await notify_user(brand_id, "Creator proposed a new price",
                           f"{creator_name} wants ₹{proposed:,.0f} for '{title}'. Accept it or cancel the booking.",
-                          link=f"/dashboard/business/campaign/{campaign_id}?creator={current_user['id']}", ntype="info", category="deal_updates")
+                          link=f"/dashboard/business/campaign/{campaign_id}?creator={current_user['id']}", ntype="info", category="deal_updates", context={'campaign': campaign, 'creator_id': current_user['id']})
         return {"booking_status": "price_revision", "proposed_amount": proposed, "new_total": round(proposed + fee, 2)}
 
     raise HTTPException(status_code=400, detail="action must be accept, decline or revise")
@@ -5461,7 +5474,7 @@ async def decide_booking_price(campaign_id: str, data: BookingPriceDecision,
         }})
         await insert_deal_system_message(campaign, "❌ The brand didn't accept the new price. The booking is cancelled and refunded.", creator_id=campaign.get("selected_creator"))
         await notify_user(campaign["selected_creator"], "Booking cancelled",
-                          f"The brand didn't accept your price for '{title}'.", link="/my-deals", ntype="warning")
+                          f"The brand didn't accept your price for '{title}'.", link="/my-deals", ntype="warning", context={'campaign': campaign})
         return {"booking_status": "declined", "refunded": refunded}
 
     if data.action != "accept":
@@ -5513,7 +5526,7 @@ async def decide_booking_price(campaign_id: str, data: BookingPriceDecision,
     await insert_deal_system_message(campaign, f"✅ The brand accepted ₹{new_subtotal:,.0f}. The booking is confirmed - the brief is next.", creator_id=campaign.get("selected_creator"))
     await notify_user(campaign["selected_creator"], "Your price was accepted",
                       f"The brand accepted ₹{new_subtotal:,.0f} for '{title}'. Wait for their brief to start.",
-                      link="/my-deals", ntype="success")
+                      link="/my-deals", ntype="success", context={'campaign': campaign})
 
     await notify_confirm_delivery_address(campaign, campaign["selected_creator"])
 
@@ -5564,7 +5577,7 @@ async def send_booking_brief(campaign_id: str, data: BookingBriefSend,
     await insert_deal_system_message(campaign, f"📋 Brief received. The work has started.\n\n{brief_text}", creator_id=campaign.get("selected_creator"))
     await notify_user(campaign["selected_creator"], "📋 Brief received - you can start",
                       f"The brand sent the brief for '{campaign.get('title') or 'your booking'}'. The work has officially started.",
-                      link="/my-deals", ntype="success")
+                      link="/my-deals", ntype="success", context={'campaign': campaign})
     return {"brief_sent": True, "brief_text": brief_text}
 
 
@@ -7584,10 +7597,10 @@ async def deliver_private_invitation(campaign: dict) -> bool:
         "immutable": True,
     })
     await notify_event(invited, "private_brief_received", {"brand_name": brand_label},
-                       link="/messages", ntype="info", category="deal_updates")
+                       link="/messages", ntype="info", category="deal_updates", context={'campaign': campaign, 'creator_id': invited})
     await notify_user(campaign['business_id'], "Private brief sent",
                       f"'{campaign.get('title', 'Your private brief')}' has been sent to the creator. You'll be notified when they respond.",
-                      link=f"/dashboard/business/campaign/{campaign_id}?creator={invited}", category="deal_updates")
+                      link=f"/dashboard/business/campaign/{campaign_id}?creator={invited}", category="deal_updates", context={'campaign': campaign, 'creator_id': invited})
     return True
 
 
@@ -7770,6 +7783,7 @@ async def create_campaign_shortlist(campaign_id: str, data: ShortlistCreate, cur
         "Your creator matches are ready",
         f"Our team shortlisted {len(shortlist)} creators for '{campaign.get('title', '')}'.",
         link=f"/dashboard/business/campaigns/{campaign_id}/shortlist",
+        context={'campaign': campaign},
     )
     return {"campaign_id": campaign_id, "match_status": "shortlisted", "count": len(shortlist)}
 
@@ -7851,7 +7865,7 @@ async def invite_shortlist_candidate(campaign_id: str, creator_id: str, data: Sh
         {"id": campaign_id},
         {"$set": {"shortlist": shortlist, "match_status": "fulfilled", "updated_at": created_at}},
     )
-    await notify_event(creator_id, "brief_invitation", {"brand_name": person_display_name(current_user, 'A brand'), "title": campaign.get('title', '')}, link="/messages", category="applications")
+    await notify_event(creator_id, "brief_invitation", {"brand_name": person_display_name(current_user, 'A brand'), "title": campaign.get('title', '')}, link="/messages", category="applications", context={'campaign': campaign, 'creator_id': creator_id})
     return {"message": "Invitation sent", "campaign_id": campaign_id, "creator_id": creator_id, "action_card": {k: v for k, v in action_card.items() if k != "_id"}}
 
 
@@ -8336,6 +8350,7 @@ async def submit_bid(campaign_id: str, data: BidCreate, current_user: dict = Dep
             f"{person_display_name(current_user, 'A creator')} placed a bid of ₹{int(data.amount or 0):,} on '{campaign.get('title', 'your campaign')}'.",
             link="/dashboard/business/pending-bids",
             ntype="info",
+            context={'campaign': campaign, 'creator_id': current_user['id']},
         )
 
     return {"message": "Bid submitted successfully"}
@@ -8371,6 +8386,7 @@ async def decline_bid(campaign_id: str, bid_id: str, current_user: dict = Depend
             f"The brand declined your bid on '{campaign.get('title', 'a campaign')}'. Keep an eye out - plenty of other briefs are open.",
             link="/browse-briefs",
             ntype="warning",
+            context={'campaign': campaign, 'creator_id': creator_id},
         )
     return {"message": "Bid declined"}
 
@@ -8634,6 +8650,8 @@ You can now communicate directly with {creator_display} to coordinate the work. 
         "created_at": datetime.now(timezone.utc).isoformat(),
         "created_by": "system"
     }
+    notification_doc['_context'] = {'campaign': campaign, 'creator_id': creator_id}
+    await enrich_notification_context(db, [notification_doc])
     await db.in_app_notifications.insert_one(notification_doc)
     queue_push(creator_id, notification_doc["title"], notification_doc["message"], notification_doc["link"], notification_doc["id"])
     await notify_confirm_delivery_address(campaign, creator_id)
@@ -8645,6 +8663,7 @@ You can now communicate directly with {creator_display} to coordinate the work. 
         f"₹{int(deal_amount):,} for '{campaign['title']}' is now held in escrow. It's released to {creator_display} once you approve their work.",
         link="/dashboard/business/wallet",
         ntype="success",
+        context={'campaign': campaign, 'creator_id': creator_id},
     )
 
     # If any deliverable's edited cut is on the creator (not UGC.ad), make sure they
@@ -8661,6 +8680,7 @@ You can now communicate directly with {creator_display} to coordinate the work. 
             f"for {self_edit_count} deliverable{'s' if self_edit_count > 1 else ''}.",
             link="/creator-dashboard",
             ntype="info",
+            context={'campaign': campaign, 'creator_id': creator_id},
         )
 
     return {
@@ -8741,6 +8761,7 @@ async def finish_hiring(campaign_id: str, current_user: dict = Depends(get_curre
          + (f"₹{int(refunded):,} for the unfilled slots is back in your wallet." if refunded > 0 else "")).strip(),
         link="/dashboard/business/wallet",
         ntype="success",
+        context={'campaign': campaign},
     )
     return {
         "message": "Hiring closed",
@@ -9027,10 +9048,11 @@ async def create_chat_action_card(data: ChatActionCardCreate, current_user: dict
                 data.recipient_id, "Creator sent a counteroffer",
                 f"{current_user.get('nickname') or 'A creator'} proposed ₹{parse_money(fields.get('modified_price')):,.0f}. Open the offer to review and respond.",
                 link=f"/messages?conv={current_user['id']}", ntype="info", email=True, category="deal_updates",
+                context={'campaign_id': card.get('deal_id'), 'creator_id': current_user['id'] if current_user.get('role') == UserRole.CREATOR else data.recipient_id},
             )
             await notify_user(current_user['id'], "Counteroffer sent",
                               "Your counteroffer has been sent to the brand. You'll be notified when they respond.",
-                              link="/messages", category="deal_updates")
+                              link="/messages", category="deal_updates", context={'campaign_id': card.get('deal_id'), 'creator_id': current_user['id'] if current_user.get('role') == UserRole.CREATOR else data.recipient_id})
         else:
             # Brand -> creator counter: the creator had no signal at all that one arrived.
             await notify_user(
@@ -9038,6 +9060,7 @@ async def create_chat_action_card(data: ChatActionCardCreate, current_user: dict
                 f"{person_display_name(current_user, 'A brand')} proposed \u20b9{parse_money(fields.get('modified_price')):,.0f}. Open Messages to accept, decline or counter.",
                 link=f"/messages?conv={current_user['id']}",
                 ntype="info", email=True, category="deal_updates",
+                context={'campaign_id': card.get('deal_id'), 'creator_id': current_user['id'] if current_user.get('role') == UserRole.CREATOR else data.recipient_id},
             )
     return {"message": "Action card created", "action_card": {key: value for key, value in card.items() if key != "_id"}}
 
@@ -9114,6 +9137,7 @@ async def enforce_brand_wallet_for_acceptance(card: dict) -> None:
             "Top up to confirm this deal",
             f"A creator accepted your offer for ₹{int(amount)} (+₹{int(brand_commission(amount))} platform fee) but your wallet holds ₹{int(balance)}. Add ₹{int(shortfall)} within 24 hours to confirm the deal.",
             link="/dashboard/business/wallet",
+            context={'card': card},
         )
         raise HTTPException(
             status_code=402,
@@ -9333,6 +9357,7 @@ async def enforce_countered_private_funding(card: dict, campaign: dict) -> None:
             f"The creator's counter-offer is \u20b9{int(settlement['amount'])} (+\u20b9{int(settlement['fee'])} platform fee). "
             f"Your reserved budget covers \u20b9{int(settlement['slot'])}, so add \u20b9{int(topup)} to accept.",
             link="/dashboard/business/wallet",
+            context={'campaign': campaign, 'card': card},
         )
         raise HTTPException(
             status_code=402,
@@ -9473,7 +9498,7 @@ async def notify_private_offer_response(card: dict, action: str, current_user: d
         elif campaign:
             link = (f"/dashboard/business/campaign/{campaign['id']}?creator={creator_id}"
                     if user.get('role') == UserRole.BUSINESS else f"/my-deals?campaign={campaign['id']}")
-        await notify_user(user['id'], title, message, link=link, category='deal_updates', ntype='warning' if action == 'reject' else 'info')
+        await notify_user(user['id'], title, message, link=link, category='deal_updates', ntype='warning' if action == 'reject' else 'info', context={'campaign': campaign, 'creator_id': creator_id})
 
 
 @api_router.post("/chat/action-cards/{card_id}/respond")
@@ -9586,6 +9611,7 @@ async def respond_chat_action_card(card_id: str, data: ChatActionCardRespond, cu
             card["sender_id"], "Creator rejected your private brief",
             f"{creator_name} rejected '{title}'. Reason: {reason}." + (f" {data.note}" if data.note else ""),
             link=link, ntype="warning", email=True, category="deal_updates",
+            context={'card': card},
         )
 
     # Bridge to the deal layer: accepting an offer creates/activates the deal,
@@ -9631,6 +9657,7 @@ async def revoke_chat_action_card(card_id: str, current_user: dict = Depends(get
         "An invitation was withdrawn",
         f"{person_display_name(current_user, 'The brand')} withdrew their {card.get('type', 'offer').replace('_', ' ')}.",
         link="/messages",
+        context={'card': card},
     )
     await record_match_event(f"{card.get('type')}_revoked", None, None, card_id=card_id, campaign_id=card.get("deal_id"))
     updated = await db.chat_action_cards.find_one({"id": card_id}, {"_id": 0})
@@ -10391,6 +10418,7 @@ async def announce_submission(campaign: dict, creator: dict, stage: Optional[str
              "title": campaign.get('title', 'your campaign'), "after": after},
             link="/dashboard/business/work-review",
             ntype="info",
+            context={'campaign': campaign, 'creator_id': creator.get('id')},
         )
 
 def deal_deadline_iso(campaign: dict, stage: Optional[str] = None) -> Optional[str]:
@@ -10647,6 +10675,7 @@ async def approve_work(work_id: str, current_user: dict = Depends(get_current_us
             work['creator_id'], "raw_video_approved",
             {"title": campaign.get('title', 'the campaign'), "due_note": f" by {due[:10]}." if due else "."},
             link="/my-deals", ntype="success", category="deal_updates",
+            context={'campaign': campaign, 'creator_id': work.get('creator_id')},
         )
         return {"message": "Raw video approved. The creator will submit the edited video next.", "payout_status": "awaiting_edited"}
 
@@ -10678,6 +10707,7 @@ async def approve_work(work_id: str, current_user: dict = Depends(get_current_us
                 campaign['business_id'], "UGC.ad is editing your video",
                 f"You approved the raw video for '{campaign.get('title', 'your campaign')}'. UGC.ad's editors are cutting the final version - you'll be asked to review it.",
                 link="/dashboard/business/work-review", ntype="info",
+                context={'campaign': campaign, 'creator_id': work.get('creator_id')},
             )
         # Fall through to the normal payout gate, counting raw approvals.
 
@@ -10716,6 +10746,7 @@ async def approve_work(work_id: str, current_user: dict = Depends(get_current_us
             work['creator_id'], "deliverable_approved",
             {"approved": progress['approved'], "required": progress['required'], "remaining": progress['remaining']},
             link="/my-deals", ntype="success", category="deal_updates",
+            context={'campaign': campaign, 'creator_id': work.get('creator_id')},
         )
         return {
             "message": f"Deliverable approved ({progress['approved']}/{progress['required']}).",
@@ -10738,7 +10769,7 @@ async def approve_work(work_id: str, current_user: dict = Depends(get_current_us
     # the campaign completed so it stops showing as "work submitted" / pending review.
     await set_campaign_rollup(campaign, now)
     await insert_deal_activity(campaign, "brand", current_user.get('nickname', 'Brand'), "content_approved", "Content approved.", creator_id=work['creator_id'])
-    await notify_event(work['creator_id'], "content_approved", link="/my-deals", ntype="success", category="deal_updates")
+    await notify_event(work['creator_id'], "content_approved", link="/my-deals", ntype="success", category="deal_updates", context={'campaign': campaign, 'creator_id': work.get('creator_id')})
     return {"message": "Content approved.", **payout_info}
 
 
@@ -11019,7 +11050,7 @@ async def release_scheduled_payout(escrow: dict) -> bool:
             "status": "success", "note": "Late-delivery fee credit",
             "created_at": now, "date": now,
         })
-        await notify_user(campaign['business_id'], "Late fee credited", f"₹{int(brand_credit)} was credited to your wallet from the creator's late-delivery fee.", link="/dashboard/business/wallet")
+        await notify_user(campaign['business_id'], "Late fee credited", f"₹{int(brand_credit)} was credited to your wallet from the creator's late-delivery fee.", link="/dashboard/business/wallet", context={'campaign': campaign, 'creator_id': creator_id})
 
     await create_payout_receipt(
         creator_id=creator_id, receipt_type="earning", gross_amount=gross,
@@ -11039,7 +11070,7 @@ async def release_scheduled_payout(escrow: dict) -> bool:
     await set_campaign_rollup(campaign, now)
     await insert_deal_activity(campaign, "system", "UGCAD.IO", "payment_released", f"Payout of ₹{int(net)} released to the creator.", creator_id=creator_id)
     if creator_id:
-        await notify_event(creator_id, "payment_released", {"amount": int(net)}, link="/withdrawal", ntype="success", category="payments")
+        await notify_event(creator_id, "payment_released", {"amount": int(net)}, link="/withdrawal", ntype="success", category="payments", context={'campaign': campaign, 'creator_id': creator_id})
     return True
 
 
@@ -11165,7 +11196,7 @@ async def waive_late_offense(offense_id: str, current_user: dict = Depends(requi
             "penalty_amount": 0, "penalty_pct": 0, "penalty_brand_credit": 0, "net_payable": net,
             "deductions": [{"label": "TDS", "amount": tds}, {"label": "Penalty", "amount": 0}],
         }})
-    await notify_user(offense.get("creator_id"), "Late-delivery penalty waived", "An admin waived a late-delivery penalty on one of your deals.", link="/my-deals")
+    await notify_user(offense.get("creator_id"), "Late-delivery penalty waived", "An admin waived a late-delivery penalty on one of your deals.", link="/my-deals", context={'campaign_id': offense.get('campaign_id'), 'creator_id': offense.get('creator_id')})
     return {"message": "Penalty waived", "offense_id": offense_id}
 
 
@@ -11438,7 +11469,7 @@ async def request_revision(work_id: str, data: RevisionRequestIn = Body(...), cu
     await insert_deal_system_message(campaign, f"Brand requested content revisions.{note}", creator_id=work['creator_id'])
     # Action-required for the creator → warning (amber ⚠), not a neutral info note.
     await notify_event(work['creator_id'], "revision_requested",
-                       link="/my-deals", ntype="warning", category="deal_updates")
+                       link="/my-deals", ntype="warning", category="deal_updates", context={'campaign': campaign, 'creator_id': work.get('creator_id')})
 
     new_balance = float(current_user.get('balance') or 0) - fee
     if used + 1 == cf.FREE_REVISION_LIMIT:
@@ -11446,6 +11477,7 @@ async def request_revision(work_id: str, data: RevisionRequestIn = Body(...), cu
             current_user['id'], "Second revision: last free revision",
             "Include all remaining changes in this revision. From the third revision, ₹500 will be deducted per revision; ₹300 goes to the creator.",
             link="/dashboard/business/work-review", ntype="warning", category="deal_updates",
+            context={'campaign': campaign, 'creator_id': work.get('creator_id')},
         )
     if paid:
         # The brand's wallet was just debited. Telling nobody is not acceptable for a
@@ -11455,6 +11487,7 @@ async def request_revision(work_id: str, data: RevisionRequestIn = Body(...), cu
             {"fee": int(fee), "free_limit": cf.FREE_REVISION_LIMIT, "revision_no": used + 1,
              "title": campaign.get('title', 'your campaign'), "balance": int(new_balance)},
             link="/dashboard/business/wallet", ntype="warning",
+            context={'campaign': campaign, 'creator_id': work.get('creator_id')},
         )
 
     return {
@@ -11811,6 +11844,7 @@ async def submit_deal_receipt(deal_id: str, data: DealReceiptSubmit, current_use
         campaign.get('business_id'), "product_received",
         {"creator_name": creator_label, "title": campaign.get('title', 'your campaign')},
         link="/dashboard/business", ntype="info", category="deal_updates",
+        context={'campaign': campaign, 'creator_id': current_user['id']},
     )
     if data.items_damaged:
         await insert_deal_activity(campaign, "creator", current_user.get('nickname', 'Creator'), "dispute_raised", "Damaged or wrong product reported.", creator_id=current_user['id'])
@@ -12008,8 +12042,9 @@ async def submit_revision_response(deal_id: str, data: DealRevisionResponseSubmi
             "Creator responded to your revision request",
             (f"The creator {label}. Work it out together in the deal chat - if you "
              "can't agree, it can be escalated to admin.") if pushed_back else f"The creator {label}.",
-            link="/dashboard/business/all-campaigns",
+            link=f"/dashboard/business/campaign/{campaign['id']}?creator={current_user['id']}",
             ntype="warning" if pushed_back else "info",
+            context={'campaign': campaign, 'creator_id': current_user['id']},
         )
 
     return {"message": "Revision response submitted", "response": data.response, "dispute_id": None}
@@ -12267,7 +12302,7 @@ async def open_admin_dispute(campaign: dict, raised_by: dict, dtype: str, reason
     if other_id and other_id != raised_by['id']:
         await notify_user(other_id, "This deal was escalated to admin",
                           "Deal activity is paused while our team reviews it.",
-                          link="/dashboard/business/all-campaigns")
+                          link="/dashboard/business/all-campaigns", context={'campaign': campaign, 'creator_id': creator_id})
     return dispute["id"]
 
 
@@ -12326,7 +12361,7 @@ async def raise_structured_dispute(deal_id: str, data: DisputeCreate, current_us
     await notify_admins(f"New {severity} dispute", f"{data.dispute_type.replace('_',' ')} on deal {make_deal_id(campaign)} - first response due in {first_hrs}h.", link="/dashboard/admin/disputes")
     other_party = deal_creator if current_user['id'] == campaign.get('business_id') else campaign.get('business_id')
     if other_party:
-        await notify_event(other_party, "dispute_raised", link="/my-deals")
+        await notify_event(other_party, "dispute_raised", link="/my-deals", context={'campaign': campaign, 'creator_id': deal_creator})
     return {"message": "Dispute raised", "dispute_id": dispute["id"], "severity": severity}
 
 
@@ -12422,7 +12457,7 @@ async def dispute_request_info(dispute_id: str, data: DisputeInfoRequest, curren
     target = dispute.get("business_id") if data.party == "brand" else dispute.get("creator_id")
     await db.disputes.update_one({"id": dispute_id}, {"$set": {"status": "info_requested", "info_requested_from": data.party, "info_request_due_at": (datetime.now(timezone.utc) + timedelta(hours=72)).isoformat(), "info_request_message": data.message}})
     if target:
-        await notify_user(target, "More information needed for your dispute", data.message + " Please respond within 72 hours.", link=f"/disputes/{dispute_id}")
+        await notify_user(target, "More information needed for your dispute", data.message + " Please respond within 72 hours.", link=f"/disputes/{dispute_id}", context={'campaign_id': dispute.get('campaign_id'), 'creator_id': dispute.get('creator_id')})
     return {"message": "Info requested", "dispute_id": dispute_id}
 
 
@@ -12616,6 +12651,7 @@ async def rule_dispute(dispute_id: str, data: DisputeRuling, current_user: dict 
             f"{(data.reasoning or '')[:120]} You may appeal within 7 days.",
             link=link,
             ntype="success" if (refund > 0 or creator_amt > 0) else "info",
+            context={'campaign_id': dispute.get('campaign_id'), 'creator_id': dispute.get('creator_id')},
         )
     if reserve_gap > 0:
         await notify_admins("Dispute ruling exceeded escrow", f"Dispute {dispute_id} needed ₹{reserve_gap} from reserve. Finance audit required.")
@@ -12862,6 +12898,7 @@ async def notify_confirm_delivery_address(campaign: dict, creator_id: Optional[s
             {"title": campaign.get('title', 'Your campaign')},
             notification_id=f"delivery_address:{campaign['id']}:{creator_id}:creator",
             link=link, ntype="warning", category="delivery_address", **({"email": False} if in_app_only else {}),
+            context={'campaign': campaign, 'creator_id': creator_id},
         )
     brand_id = campaign.get('business_id')
     brand_link = f"/dashboard/business/campaign/{campaign['id']}?creator={creator_id}"
@@ -12872,6 +12909,7 @@ async def notify_confirm_delivery_address(campaign: dict, creator_id: Optional[s
             {"title": campaign.get('title', 'Your campaign')},
             notification_id=f"delivery_address:{campaign['id']}:{creator_id}:brand",
             link=brand_link, ntype="warning", category="delivery_address", **({"email": False} if in_app_only else {}),
+            context={'campaign': campaign, 'creator_id': creator_id},
         )
 
 
@@ -13659,7 +13697,7 @@ async def update_shipment(data: ShipmentUpdate, current_user: dict = Depends(get
             if creator_id and fee > 0:
                 await db.users.update_one({"id": creator_id}, {"$inc": {"balance": fee}})
                 await db.shipments.update_one(match, {"$set": {"late_fee_applied": fee, "late_fee_days": days_late}})
-                await notify_user(creator_id, "Late-shipping fee credited", f"₹{fee} was credited to you because the brand shipped {days_late} day(s) late.", link="/withdrawal")
+                await notify_user(creator_id, "Late-shipping fee credited", f"₹{fee} was credited to you because the brand shipped {days_late} day(s) late.", link="/withdrawal", context={'campaign': campaign, 'creator_id': creator_id})
                 await insert_deal_system_message(campaign, f"Brand shipped {days_late} day(s) late - ₹{fee} late-shipping fee credited to the creator (PRD 8.9).", creator_id=creator_id)
 
     return {"message": "Shipment details updated"}
@@ -13711,6 +13749,7 @@ async def receive_shipment(data: ShipmentReceive, current_user: dict = Depends(g
         campaign['business_id'], "product_received_shipment",
         {"creator_name": current_user.get('nickname', 'The creator'), "title": campaign.get('title', 'your campaign')},
         link="/dashboard/business/shipments", ntype="success", category="deal_updates",
+        context={'campaign': campaign, 'creator_id': current_user['id']},
     )
     if data.items_damaged:
         await db.deal_action_cards.insert_one({
@@ -14376,11 +14415,13 @@ async def approve_campaign(data: ApprovalAction, current_user: dict = Depends(re
             await notify_event(
                 brand_id, "script_ready", {"title": title},
                 link=link, ntype="info", category="deal_updates",
+                context={'campaign': campaign},
             )
         elif data.action == "approve":
             await notify_event(
                 brand_id, "brief_approved_private" if is_private else "brief_approved_public", {"title": title},
                 link=link, ntype="success", category="deal_updates",
+                context={'campaign': campaign},
             )
         else:
             reason = (data.reason_details or data.reason or "").strip()
@@ -14388,6 +14429,7 @@ async def approve_campaign(data: ApprovalAction, current_user: dict = Depends(re
                 brand_id, "brief_rejected",
                 {"title": title, "reason_note": f" - {reason}" if reason else ""},
                 link=link, ntype="warning", category="deal_updates",
+                context={'campaign': campaign},
             )
 
     return {"message": f"Campaign {data.action}d"}
@@ -14551,6 +14593,7 @@ async def admin_editing_complete(work_id: str, data: EditingCompleteIn, current_
             campaign["business_id"], "edited_video_ready",
             {"title": campaign.get('title', 'your campaign')},
             link="/dashboard/business/work-review", ntype="info", category="deal_updates",
+            context={'campaign': campaign, 'creator_id': work.get('creator_id')},
         )
     if work.get("creator_id"):
         await notify_user(
@@ -14558,6 +14601,7 @@ async def admin_editing_complete(work_id: str, data: EditingCompleteIn, current_
             "Your footage was edited and sent for review",
             f"UGC.ad finished editing your submission for '{campaign.get('title', 'a campaign')}' - it's now with the brand.",
             link="/my-deals", ntype="info",
+            context={'campaign': campaign, 'creator_id': work.get('creator_id')},
         )
     await log_admin_action(current_user, "editing.completed", target_type="work", target_id=work_id,
                            after={"edited_file_url": url})
@@ -14598,11 +14642,11 @@ async def _notify_campaign_parties(campaign: dict, title: str, message: str, nty
     if brand_id:
         await notify_user(brand_id, title, message,
                           link=f"/dashboard/business/campaign/{campaign.get('id')}",
-                          ntype=ntype, email=True, category="deal_updates")
+                          ntype=ntype, email=True, category="deal_updates", context={'campaign': campaign})
     creator_id = campaign.get("selected_creator")
     if creator_id:
         await notify_user(creator_id, title, message, link="/my-deals",
-                          ntype=ntype, email=True, category="deal_updates")
+                          ntype=ntype, email=True, category="deal_updates", context={'campaign': campaign})
 
 
 @api_router.post("/admin/campaigns/{campaign_id}/pause")
@@ -14791,7 +14835,7 @@ async def admin_delete_campaign(campaign_id: str,
         })
         refunded_total += amount
         await notify_event(business_id, "escrow_refunded_deleted", {"amount": int(amount)},
-                           link="/dashboard/business/wallet", ntype="success", category="payments")
+                           link="/dashboard/business/wallet", ntype="success", category="payments", context={'campaign': campaign})
 
     deleted = {}
     for coll in set(CAMPAIGN_CHILD_COLLECTIONS):
@@ -16583,6 +16627,7 @@ async def get_my_notifications(current_user: dict = Depends(get_current_user), b
         {"_id": 0}
     ).sort("created_at", -1).limit(50).to_list(50)
 
+    await enrich_notification_context(db, notifications)
     # Resolve the distinct human authors once (usually 0-2 ids), then tag any
     # untagged notification an admin wrote. 'system' is skipped — those are genuine
     # system events and must stay chip-less.
@@ -16782,6 +16827,7 @@ async def create_notification(
         "created_by": current_user['id']
     }
     
+    await enrich_notification_context(db, [notification_doc])
     await db.in_app_notifications.insert_one(notification_doc)
     return {"message": "Notification created", "notification_id": notification_doc['id']}
 
@@ -18282,7 +18328,7 @@ async def admin_release_escrow(escrow_id: str, data: Dict[str, Any] = Body(...),
             await create_payout_receipt(creator_id=creator_id, receipt_type="earning", gross_amount=gross,
                                         campaign_id=escrow.get("campaign_id"), reference_id=escrow_id,
                                         note=f"Manual escrow release: {reason}", tds_amount=tds)
-            await notify_event(creator_id, "payment_released", {"amount": int(net)}, link="/withdrawal", ntype="success", category="payments")
+            await notify_event(creator_id, "payment_released", {"amount": int(net)}, link="/withdrawal", ntype="success", category="payments", context={'campaign': campaign, 'creator_id': creator_id})
     await log_admin_action(current_user, "escrow.release", target_type="escrow", target_id=escrow_id, reason=reason, request=request)
     return {"message": "Escrow released to creator", "escrow_id": escrow_id}
 
@@ -18312,7 +18358,7 @@ async def admin_refund_escrow(escrow_id: str, data: Dict[str, Any] = Body(...), 
             "type": "escrow_refund", "direction": "credit", "amount": round(amount, 2),
             "status": "success", "note": f"Escrow refund: {reason}", "created_at": now_iso(), "date": now_iso(),
         })
-        await notify_event(business_id, "escrow_refunded", {"amount": int(amount), "reason": reason}, link="/dashboard/business/wallet", ntype="success", category="payments")
+        await notify_event(business_id, "escrow_refunded", {"amount": int(amount), "reason": reason}, link="/dashboard/business/wallet", ntype="success", category="payments", context={'campaign': campaign, 'creator_id': escrow.get('creator_id')})
     await log_admin_action(current_user, "escrow.refund", target_type="escrow", target_id=escrow_id,
                            after={"amount": amount}, reason=reason, request=request)
     return {"message": "Escrow refunded to brand", "escrow_id": escrow_id, "amount": amount}
@@ -18532,7 +18578,7 @@ async def admin_remind_shipping_address(campaign_id: str, creator_id: Optional[s
         recipients.append((target, "/my-deals"))
     for recipient, link in recipients:
         await notify_user(recipient, "Confirm your shipping address",
-                          f"Please fill and confirm your shipping address ASAP for {campaign.get('title', 'your campaign')} so we can dispatch the product.", link=link)
+                          f"Please fill and confirm your shipping address ASAP for {campaign.get('title', 'your campaign')} so we can dispatch the product.", link=link, context={'campaign': campaign, 'creator_id': creator_id})
     await log_admin_action(current_user, "shipping.address_reminder", target_type="deal", target_id=campaign_id,
                            after={"creator_id": target, "recipients": [r[0] for r in recipients]})
     return {"message": "Address reminder sent" if recipients else "Both addresses are already confirmed"}
@@ -18600,9 +18646,9 @@ async def admin_mark_shipped(campaign_id: str, creator_id: Optional[str] = None,
         creator = await db.users.find_one({"id": target_creator_id}, {"_id": 0}) or {}
         creator_label = person_display_name(creator, "the selected creator")
         campaign_label = campaign.get("title") or "your campaign"
-        await notify_user(campaign["business_id"], "Product shipped", f"Your product for {campaign_label} has been shipped to {creator_label}.", link=f"/dashboard/business/campaign/{campaign_id}", category="deal_updates")
+        await notify_user(campaign["business_id"], "Product shipped", f"Your product for {campaign_label} has been shipped to {creator_label}.", link=f"/dashboard/business/campaign/{campaign_id}", category="deal_updates", context={'campaign': campaign, 'creator_id': target_creator_id})
     if target_creator_id:
-        await notify_event(target_creator_id, "product_shipped", link="/my-deals", category="deal_updates")
+        await notify_event(target_creator_id, "product_shipped", link="/my-deals", category="deal_updates", context={'campaign': campaign, 'creator_id': target_creator_id})
     await insert_deal_system_message(campaign, "Shipment dispatched by the platform team.", creator_id=target_creator_id)
     return {"message": "Marked as shipped"}
 
@@ -18884,7 +18930,7 @@ async def admin_force_transition(campaign_id: str, data: Dict[str, Any] = Body(.
     await insert_deal_system_message(campaign, msg)
     for uid in [campaign.get("business_id"), *(selected_creator_ids(campaign) or [campaign.get("selected_creator")])]:
         if uid:
-            await notify_user(uid, "Admin intervened in your deal", msg, link="/my-deals")
+            await notify_user(uid, "Admin intervened in your deal", msg, link="/my-deals", context={'campaign': campaign})
     return {"message": "State transition forced", "from": before_status, "to": new_status}
 
 
@@ -18936,7 +18982,7 @@ async def admin_raise_dispute(campaign_id: str, data: Dict[str, Any] = Body(...)
     await insert_deal_system_message(campaign, msg)
     for uid in [campaign.get("business_id"), *(selected_creator_ids(campaign) or [campaign.get("selected_creator")])]:
         if uid:
-            await notify_user(uid, "Dispute opened", msg, link="/my-deals")
+            await notify_user(uid, "Dispute opened", msg, link="/my-deals", context={'campaign': campaign, 'creator_id': dispute_creator})
     return {"success": True}
 
 
@@ -18952,7 +18998,7 @@ async def admin_deal_message(campaign_id: str, data: Dict[str, Any] = Body(...),
     await log_admin_action(current_user, "deal.message", target_type="deal", target_id=campaign_id, request=request)
     for uid in [campaign.get("business_id"), *(selected_creator_ids(campaign) or [campaign.get("selected_creator")])]:
         if uid:
-            await notify_user(uid, "Support posted in your deal room", message[:140], link="/my-deals")
+            await notify_user(uid, "Support posted in your deal room", message[:140], link="/my-deals", context={'campaign': campaign})
     return {"success": True}
 
 
@@ -18971,7 +19017,7 @@ async def admin_deal_notify(campaign_id: str, data: Dict[str, Any] = Body(...), 
     if party in ("creator", "both") and campaign.get("selected_creator"):
         targets.append(campaign["selected_creator"])
     for uid in targets:
-        await notify_user(uid, "Message from support", message, link="/my-deals")
+        await notify_user(uid, "Message from support", message, link="/my-deals", context={'campaign': campaign})
     await log_admin_action(current_user, "deal.notify", target_type="deal", target_id=campaign_id, request=request)
     return {"success": True}
 
