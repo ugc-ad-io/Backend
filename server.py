@@ -3146,18 +3146,37 @@ def get_brief_sections(campaign: dict) -> List[dict]:
     brief_text = campaign.get('brief_text') or ''
     budget_text = f"Budget: {campaign.get('budget_min', 0)} - {campaign.get('budget_max', 0)} INR"
     objectives = campaign.get('objectives') or []
-    objective_text = ', '.join(objectives) if objectives else brief_text
+    objective_text = ', '.join(objectives) if objectives else ''
     fields = [
         ("Campaign Overview", campaign.get('campaign_basics') or brief_text),
         ("Deliverables", campaign.get('deliverables') or objective_text),
-        ("Creative Requirements", campaign.get('creative_requirements') or brief_text),
+        ("Creative Requirements", campaign.get('creative_requirements') or ''),
         ("Creative Restrictions", campaign.get('creative_restrictions') or campaign.get('restrictions') or ''),
         ("Style Guidance", campaign.get('style_guidance') or campaign.get('tone') or ''),
         ("Usage Rights", campaign.get('usage_rights') or campaign.get('usage') or ''),
         ("Timeline & Budget", campaign.get('timeline_budget') or budget_text),
-        ("Review Summary", campaign.get('review_summary') or brief_text)
+        ("Review Summary", campaign.get('review_summary') or '')
     ]
-    return [{"title": title, "content": content or "Not specified"} for title, content in fields]
+    sections, seen = [], set()
+    for title, content in fields:
+        key = ' '.join(str(content or '').split()).casefold()
+        if key and key not in seen:
+            sections.append({"title": title, "content": content})
+            seen.add(key)
+    return sections
+
+
+def product_has_arrived(campaign: dict, shipment: Optional[dict], receipt: Optional[dict]) -> bool:
+    if not campaign.get('requires_shipment'):
+        return False
+    shipment, receipt = shipment or {}, receipt or {}
+    status = str(shipment.get('courier_status') or shipment.get('status') or '').lower()
+    return bool(receipt.get('received_at') or shipment.get('received_at') or status in ['delivered', 'received'])
+
+
+def require_product_arrival(context: dict):
+    if not product_has_arrived(context['campaign'], context.get('shipment'), context.get('receipt')):
+        raise HTTPException(status_code=409, detail="You can report a damaged or wrong product only after delivery or confirming receipt.")
 
 def normalize_shipment(campaign: dict, shipment: Optional[dict]) -> dict:
     shipment = shipment or {}
@@ -3781,7 +3800,7 @@ async def build_deal_response(context: dict, viewer: dict) -> dict:
         "edit_flow": edit_flow,
         "can_mark_received": can_mark_received,
         "can_raise_dispute": viewer.get('role') in [UserRole.CREATOR, UserRole.BUSINESS],
-        "can_report_damage": viewer.get('role') == UserRole.CREATOR and bool(campaign.get('requires_shipment')) and not normalized_receipt.get('items_damaged')
+        "can_report_damage": viewer.get('role') == UserRole.CREATOR and product_has_arrived(campaign, context.get('shipment'), context.get('receipt')) and not normalized_receipt.get('items_damaged')
     }
 
 # Auth Routes
@@ -9040,6 +9059,10 @@ async def review_chat_false_positive(violation_id: str, data: ChatFalsePositiveR
 @api_router.post("/chat/action-cards")
 async def create_chat_action_card(data: ChatActionCardCreate, current_user: dict = Depends(get_current_user)):
     await validate_chat_access(current_user, data.recipient_id, allow_action_cards_only=True)
+    if data.type == 'damage_report':
+        if not data.deal_id:
+            raise HTTPException(status_code=400, detail="A delivered product order is required for a damage report")
+        require_product_arrival(await get_deal_context(data.deal_id, current_user))
     # Creators can't open a dispute directly — they resolve with the brand first and
     # escalate to admin only if that fails (mirrors the deal-room /dispute guard).
     if data.type == "raise_dispute" and current_user.get("role") == UserRole.CREATOR:
@@ -12161,6 +12184,8 @@ async def create_deal_action_card(deal_id: str, data: DealActionCardSubmit, curr
     if data.type not in ["milestone_update", "damage_report", "escalate_to_admin", "raise_dispute"]:
         raise HTTPException(status_code=400, detail="Invalid action card type")
     context = await get_deal_context(deal_id, current_user)
+    if data.type == 'damage_report':
+        require_product_arrival(context)
     campaign = context['campaign']
     # Creators can't open a dispute directly (mirrors the /dispute and chat-action-card
     # guards) — they resolve with the brand first, then escalate to admin if needed.
@@ -12193,6 +12218,8 @@ async def create_deal_action_card(deal_id: str, data: DealActionCardSubmit, curr
 
 async def create_issue_action(deal_id: str, current_user: dict, issue_type: str, title: str, activity_message: str, payload: DealIssueSubmit):
     context = await get_deal_context(deal_id, current_user)
+    if issue_type == 'damage_report':
+        require_product_arrival(context)
     campaign = context['campaign']
     card = {
         "id": str(uuid.uuid4()),
