@@ -1091,14 +1091,8 @@ async def _validate_profile_instagram(profile_data: dict):
     if not isinstance(raw, str) or not _instagram_handle(raw):
         raise HTTPException(status_code=400, detail="Enter a valid Instagram profile URL or @username.")
     handle = _instagram_handle(raw)
-    result = await asyncio.to_thread(_check_instagram_sync, handle)
-    # Instagram can return login walls, rate limits or timeouts for real profiles.
-    # An unavailable lookup must not prevent saving a correctly formatted link.
-    # This accepts the link without claiming the account has been verified.
-    if result.get("valid") is not True and result.get("uncertain") is not True:
-        if result.get("reason") == "not_found":
-            raise HTTPException(status_code=400, detail="This Instagram account doesn't exist. Check the username.")
-        raise HTTPException(status_code=503, detail="We couldn't confirm this Instagram account. Please try again before submitting.")
+    # Profile setup validates format only. Instagram login walls and lookup
+    # availability must not prevent a creator or brand from submitting.
     links["instagram"] = f"https://instagram.com/{handle}"
 
 

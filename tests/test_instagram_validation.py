@@ -42,19 +42,31 @@ def test_only_positive_profile_evidence_passes(monkeypatch, status, body, valid)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('role', ['creator', 'business'])
-@pytest.mark.parametrize('result,code', [
-    ({'valid': False, 'reason': 'not_found'}, 400),
-])
-async def test_confirmed_missing_account_cannot_be_saved(monkeypatch, role, result, code):
-    database = AsyncMongoMockClient()['instagram_validation']
+async def test_profile_save_checks_format_without_account_lookup(monkeypatch, role):
+    database = AsyncMongoMockClient()['instagram_format_only']
     monkeypatch.setattr(server, 'db', database)
-    monkeypatch.setattr(server, '_check_instagram_sync', Mock(return_value=result))
+    lookup = Mock(side_effect=AssertionError('Profile submission must not look up Instagram'))
+    monkeypatch.setattr(server, '_check_instagram_sync', lookup)
+    user = {'id': 'applicant', 'role': role}
+    await database.users.insert_one(dict(user))
+    model, save = (server.CreatorProfileUpdate, server.update_creator_profile) if role == 'creator' else (server.BusinessProfileUpdate, server.update_business_profile)
+    await save(model(social_links={'instagram': '@random_handle'}), user)
+    saved = await database.users.find_one({'id': user['id']})
+    assert saved['profile']['social_links']['instagram'] == 'https://instagram.com/random_handle'
+    lookup.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('role', ['creator', 'business'])
+async def test_malformed_instagram_cannot_be_saved(monkeypatch, role):
+    database = AsyncMongoMockClient()['instagram_invalid_format']
+    monkeypatch.setattr(server, 'db', database)
     user = {'id': 'applicant', 'role': role}
     await database.users.insert_one(dict(user))
     model, save = (server.CreatorProfileUpdate, server.update_creator_profile) if role == 'creator' else (server.BusinessProfileUpdate, server.update_business_profile)
     with pytest.raises(HTTPException) as exc:
-        await save(model(social_links={'instagram': '@random_handle'}), user)
-    assert exc.value.status_code == code
+        await save(model(social_links={'instagram': '@@invalid'}), user)
+    assert exc.value.status_code == 400
     assert 'profile' not in await database.users.find_one({'id': user['id']})
 
 
