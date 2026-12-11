@@ -100,6 +100,8 @@ def _google_audiences() -> List[str]:
 # the app's bundle id, not a separate client id. PyJWKClient fetches and caches
 # Apple's rotating signing keys, so there is nothing to refresh by hand.
 APPLE_BUNDLE_ID = os.environ.get('APPLE_BUNDLE_ID', 'io.ugcad.app')
+APPLE_SERVICES_ID = os.environ.get('APPLE_SERVICES_ID', '').strip()
+APPLE_WEB_REDIRECT_URI = os.environ.get('APPLE_WEB_REDIRECT_URI', '').strip()
 # Accepted token audiences: the bundle id plus an optional Services ID (web flow) and any
 # extra ids in APPLE_AUDIENCES (comma-separated).
 APPLE_AUDIENCES = [a.strip() for a in ','.join([APPLE_BUNDLE_ID, os.environ.get('APPLE_SERVICES_ID', ''), os.environ.get('APPLE_AUDIENCES', '')]).split(',') if a.strip()]
@@ -303,6 +305,7 @@ class AppleAuthRequest(BaseModel):
     # Apple returns the name ONLY on the very first authorization, and never in
     # the token — the client has to pass it through or it is lost for good.
     full_name: Optional[str] = None
+    nonce: Optional[str] = Field(default=None, min_length=16, max_length=128, regex=r'^[A-Za-z0-9_-]+$')
 
     @validator('full_name', pre=True)
     def _flatten_name(cls, v):
@@ -4149,6 +4152,22 @@ def _auth_response(user: dict) -> dict:
     }
 
 
+@api_router.get("/auth/apple/config")
+async def apple_web_config():
+    """Public browser configuration; Apple keys and client secrets stay on the server."""
+    from ipaddress import ip_address
+    parsed = urlparse(APPLE_WEB_REDIRECT_URI)
+    try:
+        ip_address(parsed.hostname or '')
+        is_ip = True
+    except ValueError:
+        is_ip = False
+    enabled = bool(APPLE_SERVICES_ID and APPLE_SERVICES_ID != APPLE_BUNDLE_ID and parsed.scheme == 'https'
+                   and parsed.hostname and parsed.hostname != 'localhost' and not is_ip and not parsed.fragment)
+    return {"enabled": enabled, "client_id": APPLE_SERVICES_ID if enabled else None,
+            "redirect_uri": APPLE_WEB_REDIRECT_URI if enabled else None}
+
+
 @api_router.post("/auth/apple")
 async def apple_auth(data: AppleAuthRequest, totp_token: Optional[str] = None):
     """Sign in / sign up with Apple. Required by App Store guideline 4.8 wherever
@@ -4178,6 +4197,13 @@ async def apple_auth(data: AppleAuthRequest, totp_token: Optional[str] = None):
         # Covers a bad signature, the wrong audience, and an expired token.
         # The reason is deliberately not echoed back to the client.
         raise HTTPException(status_code=401, detail="Invalid or expired Apple credential")
+
+    # Browser authorizations are bound to the nonce generated for that popup.
+    # The native iOS path retains its existing token contract.
+    web_token = bool(APPLE_SERVICES_ID and APPLE_SERVICES_ID != APPLE_BUNDLE_ID and APPLE_SERVICES_ID in (
+        info.get('aud') if isinstance(info.get('aud'), list) else [info.get('aud')]))
+    if (web_token and not data.nonce) or (data.nonce and not hmac.compare_digest(str(info.get('nonce') or '').encode(), data.nonce.encode())):
+        raise HTTPException(status_code=401, detail="Apple sign-in session does not match. Please try again.")
 
     apple_sub = info.get("sub")
     if not apple_sub:

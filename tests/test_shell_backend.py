@@ -195,10 +195,12 @@ _KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 _PRIV = _KEY.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
 
 
-def _apple_token(aud="io.ugcad.app", sub="apple-sub-1", email=None):
+def _apple_token(aud="io.ugcad.app", sub="apple-sub-1", email=None, nonce=None):
     claims = {"iss": "https://appleid.apple.com", "aud": aud, "sub": sub, "exp": int(time.time()) + 600}
     if email:
         claims["email"] = email
+    if nonce:
+        claims['nonce'] = nonce
     return pyjwt.encode(claims, _PRIV, algorithm="RS256")
 
 
@@ -245,6 +247,42 @@ async def test_apple_links_existing_email_and_checks_audience(apple):
     with pytest.raises(HTTPException) as e:  # unknown sub and no email: nothing to create an account with
         await server.apple_auth(server.AppleAuthRequest(identity_token=_apple_token(sub="new")))
     assert e.value.status_code == 401
+
+
+@pytest.mark.parametrize('services_id,redirect,enabled', [
+    ('io.ugcad.web', 'https://ugcad.io/auth', True),
+    ('', 'https://ugcad.io/auth', False),
+    ('io.ugcad.web', '', False),
+    ('io.ugcad.web', 'http://localhost/auth', False),
+    ('io.ugcad.web', 'https://127.0.0.1/auth', False),
+    ('io.ugcad.web', 'https://ugcad.io/auth#callback', False),
+    ('io.ugcad.app', 'https://ugcad.io/auth', False),
+])
+async def test_apple_web_configuration_requires_registered_public_https_values(monkeypatch, services_id, redirect, enabled):
+    monkeypatch.setattr(server, 'APPLE_SERVICES_ID', services_id)
+    monkeypatch.setattr(server, 'APPLE_WEB_REDIRECT_URI', redirect)
+    config = await server.apple_web_config()
+    assert config == {'enabled': enabled, 'client_id': services_id if enabled else None, 'redirect_uri': redirect if enabled else None}
+
+
+async def test_apple_web_nonce_is_checked_before_creating_or_linking_an_account(apple, monkeypatch):
+    monkeypatch.setattr(server, 'APPLE_SERVICES_ID', 'io.ugcad.web')
+    nonce = 'nonce-for-this-popup-12345'
+    token = _apple_token(aud='io.ugcad.web', email='web@example.com', nonce=nonce)
+    for supplied in [None, 'nonce-for-someone-else']:
+        with pytest.raises(HTTPException) as error:
+            await server.apple_auth(server.AppleAuthRequest(identity_token=token, nonce=supplied, role='creator'))
+        assert error.value.status_code == 401
+    assert await apple.users.count_documents({}) == 0
+    response = await server.apple_auth(server.AppleAuthRequest(identity_token=token, nonce=nonce, role='creator', full_name='Web Creator'))
+    assert response['token'] and response['role'] == 'creator'
+    assert (await apple.users.find_one({'email': 'web@example.com'}))['full_name'] == 'Web Creator'
+
+
+async def test_native_apple_signin_does_not_require_a_web_nonce(apple, monkeypatch):
+    monkeypatch.setattr(server, 'APPLE_SERVICES_ID', 'io.ugcad.web')
+    response = await server.apple_auth(server.AppleAuthRequest(identity_token=_apple_token(email='native@example.com'), role='business'))
+    assert response['token'] and response['role'] == 'business'
 
 
 @pytest.mark.asyncio
