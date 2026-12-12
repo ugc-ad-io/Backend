@@ -1,9 +1,17 @@
 import uuid
+from unittest.mock import AsyncMock
+from mongomock_motor import AsyncMongoMockClient
 
 import pytest
 from fastapi import HTTPException
 
 import server
+
+
+@pytest.fixture(autouse=True)
+async def isolated_wallet_db(monkeypatch):
+    monkeypatch.setattr(server, 'db', AsyncMongoMockClient()['wallet_regressions'])
+    monkeypatch.setattr(server, 'issue_wallet_receipt', AsyncMock())
 
 
 TEST_PREFIX = "test-business-wallet"
@@ -104,7 +112,7 @@ async def test_wallet_rejects_non_business_and_unapproved_business():
         assert non_business.value.status_code == 403
 
         with pytest.raises(HTTPException) as unapproved:
-            await server.get_business_wallet(brand_user)
+            await server.recharge_business_wallet(recharge_payload(), brand_user)
         assert unapproved.value.status_code == 403
     finally:
         await cleanup(test_ids)
@@ -147,7 +155,7 @@ async def test_wallet_returns_balance_tiers_progress_and_transactions():
         assert response["available_balance"] == 25000
         assert response["minimum_chat_balance"] == 2500
         assert response["chat_unlocked"] is True
-        assert response["plan_name"] == "Brand Pro"
+        assert response["plan_name"] == "Starter"
         assert response["recharge_bonus"]["current_tier_percent"] == 7
         assert response["recharge_bonus"]["next_tier_percent"] == 10
         assert response["bonus_tiers"] == server.WALLET_BONUS_TIERS
@@ -162,7 +170,7 @@ async def test_wallet_recharge_validates_minimum_amount():
     await seed_gateway("cashfree")
     try:
         with pytest.raises(HTTPException) as exc:
-            await server.recharge_business_wallet(recharge_payload(amount=4999), brand_user)
+            await server.recharge_business_wallet(recharge_payload(amount=2499), brand_user)
         assert exc.value.status_code == 400
     finally:
         await cleanup(test_ids)
@@ -188,52 +196,27 @@ async def test_wallet_recharge_creates_transaction_with_bonus():
 
 
 @pytest.mark.asyncio
-async def test_payment_verify_credits_wallet_once_and_writes_ledger():
+async def test_payment_verify_rejects_unverified_cashfree_without_credit():
     test_ids, brand_user = await seed_brand()
     await seed_gateway("cashfree")
-    try:
-        order = await server.recharge_business_wallet(recharge_payload(amount=10000), brand_user)
-        verify_payload = server.PaymentVerifyRequest(
-            cashfree_order_id=order["order_id"],
-            cashfree_payment_id="cf_pay_123",
-        )
-
-        first = await server.verify_payment(verify_payload, brand_user)
-        second = await server.verify_payment(verify_payload, brand_user)
-
-        assert first["wallet_balance"] == 10300
-        assert second["wallet_balance"] == 10300
-        updated_user = await server.db.users.find_one({"id": test_ids["brand_id"]}, {"_id": 0})
-        assert updated_user["balance"] == 10300
-
-        ledger = await server.db.wallet_ledger.find({"user_id": test_ids["brand_id"]}, {"_id": 0}).to_list(10)
-        assert sorted(row["type"] for row in ledger) == ["Bonus Credit", "Wallet Recharge"]
-        assert sorted(row["amount"] for row in ledger) == [300, 10000]
-    finally:
-        await cleanup(test_ids)
+    order = await server.recharge_business_wallet(recharge_payload(amount=10000), brand_user)
+    payload = server.PaymentVerifyRequest(cashfree_order_id=order["order_id"], cashfree_payment_id="invented")
+    with pytest.raises(HTTPException) as exc:
+        await server.verify_payment(payload, brand_user)
+    assert exc.value.status_code == 503
+    assert (await server.db.users.find_one({"id": brand_user['id']}))['balance'] == 0
+    assert await server.db.wallet_ledger.count_documents({}) == 0
 
 
 @pytest.mark.asyncio
-async def test_cashfree_webhook_success_credits_wallet_once():
+async def test_cashfree_webhook_rejects_unsigned_success_without_credit():
     test_ids, brand_user = await seed_brand()
     await seed_gateway("cashfree")
-    try:
-        order = await server.recharge_business_wallet(recharge_payload(amount=50000), brand_user)
-        webhook = {
-            "type": "PAYMENT_SUCCESS_WEBHOOK",
-            "data": {
-                "order": {"order_id": order["order_id"]},
-                "payment": {"cf_payment_id": "cf_pay_webhook_123"},
-            },
-        }
-
+    order = await server.recharge_business_wallet(recharge_payload(amount=50000), brand_user)
+    webhook = {"type": "PAYMENT_SUCCESS_WEBHOOK", "data": {
+        "order": {"order_id": order["order_id"]}, "payment": {"cf_payment_id": "invented"}}}
+    with pytest.raises(HTTPException) as exc:
         await server.cashfree_webhook(webhook)
-        await server.cashfree_webhook(webhook)
-
-        updated_user = await server.db.users.find_one({"id": test_ids["brand_id"]}, {"_id": 0})
-        assert updated_user["balance"] == 55000
-        ledger = await server.db.wallet_ledger.find({"user_id": test_ids["brand_id"]}, {"_id": 0}).to_list(10)
-        assert sorted(row["type"] for row in ledger) == ["Bonus Credit", "Wallet Recharge"]
-        assert sorted(row["amount"] for row in ledger) == [5000, 50000]
-    finally:
-        await cleanup(test_ids)
+    assert exc.value.status_code == 503
+    assert (await server.db.users.find_one({"id": brand_user['id']}))['balance'] == 0
+    assert await server.db.wallet_ledger.count_documents({}) == 0

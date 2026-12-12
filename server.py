@@ -31,6 +31,7 @@ import qrcode
 import io
 import base64
 import re
+import unicodedata
 import razorpay
 import hmac
 import hashlib
@@ -2461,12 +2462,19 @@ def business_profile_defaults(user: dict, settings: Optional[dict] = None) -> di
     profile = user.get("profile") or {}
     return {
         "brand_name": settings.get("brand_name") or profile.get("business_name") or user.get("business_name") or user.get("nickname") or "",
-        "contact_person": settings.get("contact_person") or user.get("contact_person") or user.get("nickname") or "",
+        "contact_person": settings.get("contact_person") or profile.get("contact_person") or user.get("contact_person") or user.get("full_name") or user.get("nickname") or "",
         "work_email": settings.get("work_email") or user.get("email") or "",
-        "phone_number": settings.get("phone_number") or user.get("phone_number") or "",
+        "phone_number": settings.get("phone_number") or profile.get("phone") or profile.get("phone_number") or user.get("phone_full") or user.get("phone_number") or user.get("phone") or "",
         "website_url": settings.get("website_url") or profile.get("website") or user.get("website") or user.get("business_website") or "",
         "logo_url": settings.get("logo_url") or profile.get("logo") or user.get("logo_url") or ""
     }
+
+def business_plan_name(user: dict, billing: Optional[dict] = None) -> str:
+    """Share plan identity across settings, wallet and plan cards; legacy Pro was a placeholder."""
+    raw = str((billing or {}).get("plan_name") or user.get("plan_name") or "Starter").strip()
+    key = raw.lower().removeprefix("brand ")
+    return {"starter": "Starter", "growth": "Growth", "scale": "Scale", "pro": "Starter"}.get(key, raw)
+
 
 def business_company_defaults(user: dict, settings: Optional[dict] = None) -> dict:
     settings = settings or {}
@@ -2479,13 +2487,13 @@ def business_company_defaults(user: dict, settings: Optional[dict] = None) -> di
         kyb_status = "rejected"
     return {
         "business_type": settings.get("business_type") or profile.get("product_type") or "",
-        "gst_number": settings.get("gst_number") or user.get("gst_number") or "",
+        "gst_number": settings.get("gst_number") or profile.get("gstin") or profile.get("gst_number") or user.get("gst_number") or "",
         "business_category": settings.get("business_category") or profile.get("industry_category") or "",
-        "country": settings.get("country") or "India",
-        "billing_address": settings.get("billing_address") or "",
-        "city": settings.get("city") or "",
-        "state": settings.get("state") or "",
-        "pincode": settings.get("pincode") or "",
+        "country": settings.get("country") or profile.get("country") or "India",
+        "billing_address": settings.get("billing_address") or profile.get("billing_address") or "",
+        "city": settings.get("city") or profile.get("city") or "",
+        "state": settings.get("state") or profile.get("state") or "",
+        "pincode": settings.get("pincode") or profile.get("pincode") or "",
         "kyb_status": settings.get("kyb_status") or kyb_status
     }
 
@@ -4038,7 +4046,9 @@ async def google_auth(data: GoogleAuthRequest, totp_token: Optional[str] = None)
     if info.get("email_verified") not in (True, "true"):
         raise HTTPException(status_code=403, detail="Your Google email is not verified")
 
-    user = await db.users.find_one({"email": email}, {"_id": 0})
+    user = await db.users.find_one({"google_id": info["sub"]}, {"_id": 0}) if info.get("sub") else None
+    if not user:
+        user = await db.users.find_one({"email": email}, {"_id": 0})
 
     if not user:
         # New account — role from the signup selector, defaulting to creator.
@@ -4089,7 +4099,7 @@ async def google_auth(data: GoogleAuthRequest, totp_token: Optional[str] = None)
         # mirroring /auth/login.
         if user.get('active') is False:
             link_active = {"active": True}
-            await db.users.update_one({"email": email}, {"$set": link_active})
+            await db.users.update_one({"id": user["id"]} if user.get("id") else {"email": email}, {"$set": link_active})
             user.update(link_active)
 
         # Backfill/link fields on the existing account. Match by email (always
@@ -4104,7 +4114,7 @@ async def google_auth(data: GoogleAuthRequest, totp_token: Optional[str] = None)
             if not user.get("profile_photo") and info.get("picture"):
                 link["profile_photo"] = info.get("picture")
         if link:
-            await db.users.update_one({"email": email}, {"$set": link})
+            await db.users.update_one({"google_id": info["sub"]} if user.get("google_id") else {"email": email}, {"$set": link})
             user.update(link)
 
     token = create_token(user["id"], user.get("email", email), user.get("role"))
@@ -5049,11 +5059,7 @@ async def get_business_wallet(current_user: dict = Depends(get_approved_business
     )
     balance = to_float(wallet_owner.get("balance"))
     settings = await db.business_settings.find_one({"business_id": ws_id}, {"_id": 0})
-    plan_name = (
-        ((settings or {}).get("billing") or {}).get("plan_name") or
-        current_user.get("plan_name") or
-        "Brand Starter"
-    )
+    plan_name = business_plan_name(wallet_owner, (settings or {}).get("billing"))
 
     ledger_rows = await db.wallet_ledger.find({"user_id": ws_id}, {"_id": 0}).to_list(1000)
     ledger_transaction_ids = {row.get("transaction_id") for row in ledger_rows if row.get("transaction_id")}
@@ -6309,9 +6315,11 @@ async def accept_team_invite(data: TeamAcceptRequest):
 
 @api_router.get("/business/settings/billing")
 async def get_business_settings_billing(current_user: dict = Depends(get_current_business_user)):
+    ws_id = _brand_ws_id(current_user)
+    owner = current_user if ws_id == current_user["id"] else (await db.users.find_one({"id": ws_id}, {"_id": 0}) or current_user)
     settings = await db.business_settings.find_one({"business_id": _brand_ws_id(current_user)}, {"_id": 0})
     billing = (settings or {}).get("billing") or {}
-    transactions = await db.payment_transactions.find({"user_id": current_user["id"]}, {"_id": 0}).sort("created_at", -1).limit(20).to_list(20)
+    transactions = await db.payment_transactions.find({"user_id": ws_id}, {"_id": 0}).sort("created_at", -1).limit(20).to_list(20)
     campaigns = await db.campaigns.find({"business_id": _brand_ws_id(current_user)}, {"_id": 0}).to_list(10000)
     current_month_start = month_start(datetime.now(timezone.utc))
     next_month_start = add_months(current_month_start, 1)
@@ -6321,10 +6329,10 @@ async def get_business_settings_billing(current_user: dict = Depends(get_current
         if is_between_iso(campaign.get("created_at"), current_month_start, next_month_start)
     )
     return {
-        "plan_name": billing.get("plan_name", "Pro"),
+        "plan_name": business_plan_name(owner, billing),
         # The platform fee actually charged on top of a deal is the live global
         # rate (see brand_commission()), so report that — not a stale stored copy.
-        "commission_rate": sales.brand_fee_percent(current_user, commission_percent()),
+        "commission_rate": sales.brand_fee_percent(owner, commission_percent()),
         "next_billing_date": billing.get("next_billing_date"),
         "monthly_budget_used": monthly_budget_used,
         "monthly_budget_limit": billing.get("monthly_budget_limit", 0),
@@ -6406,6 +6414,8 @@ async def delete_business_settings_session(session_id: str, current_user: dict =
 
 @api_router.get("/business/settings/summary")
 async def get_business_settings_summary(current_user: dict = Depends(get_current_business_user)):
+    ws_id = _brand_ws_id(current_user)
+    owner = current_user if ws_id == current_user["id"] else (await db.users.find_one({"id": ws_id}, {"_id": 0}) or current_user)
     settings = await db.business_settings.find_one({"business_id": _brand_ws_id(current_user)}, {"_id": 0})
     billing = (settings or {}).get("billing") or {}
     team_count = 1 + await db.business_team_members.count_documents({
@@ -6413,8 +6423,8 @@ async def get_business_settings_summary(current_user: dict = Depends(get_current
         "status": {"$in": ["active", "invited"]}
     })
     return {
-        "active_plan": billing.get("plan_name", "Pro"),
-        "wallet_balance": current_user.get("balance", 0),
+        "active_plan": business_plan_name(owner, billing),
+        "wallet_balance": owner.get("balance", 0),
         "team_count": team_count
     }
 
@@ -6513,7 +6523,7 @@ def _resubmission_fields(current_user: dict, now_str: str) -> dict:
         return {}
     review = dict(current_user.get("review") or {})
     review["resubmitted_at"] = now_str
-    return {"approval_status": ApprovalStatus.PENDING, "review": review}
+    return {"approval_status": ApprovalStatus.PENDING, "review": review, "submitted_at": now_str}
 
 
 @api_router.put("/profile/creator")
@@ -6586,6 +6596,8 @@ async def update_creator_profile(data: CreatorProfileUpdate, current_user: dict 
             update_fields["username"] = normalized
             update_fields["handle_locked"] = True
 
+    if not was_approved:
+        update_fields["submitted_at"] = now_str
     _apply_reapplication_fields(current_user, update_fields, now_str)
 
     update_op = {"$set": update_fields}
@@ -6657,6 +6669,7 @@ async def update_business_profile(data: BusinessProfileUpdate, current_user: dic
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     if not was_approved:
+        set_fields["submitted_at"] = set_fields["updated_at"]
         set_fields.update(_resubmission_fields(current_user, set_fields["updated_at"]))
     # The brand's name becomes their display name (replaces any auto handle).
     brand_display = str(
@@ -6929,17 +6942,17 @@ async def submit_kyc(data: Dict[str, Any] = Body(...), current_user: dict = Depe
     aadhaar = re.sub(r"\D", "", str(data.get("aadhaar_number") or ""))
     dob = str(data.get("date_of_birth") or "").strip()[:10]
     gender = str(data.get("gender") or "").strip().lower()
-    if not name:
-        raise HTTPException(status_code=400, detail="Enter your full legal name.")
     if any(char.isdigit() for char in name):
         raise HTTPException(status_code=400, detail="Your full legal name cannot contain numbers.")
+    if not name or sum(c.isalpha() for c in name) < 2 or not all(c.isalpha() or unicodedata.category(c).startswith("M") or c.isspace() or c in "'- .\u2019" for c in name):
+        raise HTTPException(status_code=400, detail="Enter your full legal name using letters.")
     if not PAN_RE.match(pan):
         raise HTTPException(status_code=400, detail="PAN must look like ABCDE1234F.")
     # Aadhaar is optional per spec; if given it must be valid.
     if aadhaar and not aadhaar_valid(aadhaar):
         raise HTTPException(status_code=400, detail="That Aadhaar number is not valid.")
     age = age_years(dob)
-    if age is None:
+    if age is None or age > 120:
         raise HTTPException(status_code=400, detail="Enter a valid date of birth.")
     if age < 18:
         raise HTTPException(status_code=400, detail="You must be at least 18 to receive payouts.")
@@ -14403,8 +14416,10 @@ async def approve_profile(data: ApprovalAction, current_user: dict = Depends(req
         "approval_status": status,
         "review": review,
         "approval_reason": data.reason_details or data.reason or "",
-        "approved_at": now_stamp
+        "reviewed_at": now_stamp
     }
+    if status == ApprovalStatus.APPROVED:
+        update_data["approved_at"] = now_stamp
     if user.get("role") == UserRole.CREATOR:
         is_approved = status == ApprovalStatus.APPROVED
         update_data["creator_directory_visible"] = is_approved
@@ -14425,7 +14440,7 @@ async def approve_profile(data: ApprovalAction, current_user: dict = Depends(req
 
     await db.users.update_one(
         {"id": data.item_id},
-        {"$set": update_data}
+        {"$set": update_data, **({"$unset": {"approved_at": ""}} if status != ApprovalStatus.APPROVED else {})}
     )
 
     # Branded decision email to the applicant (fire-and-forget — never blocks the decision).
@@ -16198,16 +16213,10 @@ async def verify_payment(
                 raise HTTPException(status_code=400, detail="Invalid payment signature")
         
         else:
-            # Cashfree verification would go here
-            credit_result = await credit_wallet_for_successful_transaction(transaction, gateway_payment_id)
-            
-            return {
-                "success": True,
-                "message": "Payment verified successfully",
-                "transaction_id": transaction['id'],
-                "transaction": credit_result["transaction"],
-                "wallet_balance": credit_result["wallet_balance"],
-            }
+            # Never treat a client-supplied payment ID as proof of payment.
+            # Cashfree checkout is currently a placeholder; fail closed until
+            # server-side payment verification is implemented for this gateway.
+            raise HTTPException(status_code=503, detail="Payment verification is not available for this gateway. Contact support.")
     
     except HTTPException:
         raise
@@ -16300,42 +16309,8 @@ async def razorpay_webhook(request: Request):
 # Cashfree Webhook
 @api_router.post("/webhooks/cashfree")
 async def cashfree_webhook(request: dict):
-    """Handle Cashfree webhook notifications"""
-    try:
-        # Implement Cashfree webhook handling
-        event_type = request.get("type")
-        data = request.get("data", {})
-        
-        if event_type == "PAYMENT_SUCCESS_WEBHOOK":
-            order = data.get("order", {})
-            payment = data.get("payment", {})
-            
-            order_id = order.get("order_id")
-            payment_id = payment.get("cf_payment_id")
-            transaction = await db.payment_transactions.find_one({"gateway_order_id": order_id})
-            if transaction:
-                await credit_wallet_for_successful_transaction(transaction, payment_id)
-                await db.payment_transactions.update_one(
-                    {"id": transaction["id"]},
-                    {"$set": {"webhook_received": True}}
-                )
-        
-        elif event_type == "PAYMENT_FAILED_WEBHOOK":
-            order = data.get("order", {})
-            order_id = order.get("order_id")
-            
-            await db.payment_transactions.update_one(
-                {"gateway_order_id": order_id},
-                {"$set": {
-                    "status": "failed",
-                    "webhook_received": True
-                }}
-            )
-        
-        return {"status": "ok"}
-    
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    """Reject callbacks until signed Cashfree verification is implemented."""
+    raise HTTPException(status_code=503, detail="Cashfree webhook verification is not available")
 
 # Notification Gateway Management Endpoints
 @api_router.post("/admin/notification-gateway")
@@ -19234,7 +19209,7 @@ async def admin_review_kyc(user_id: str, data: Dict[str, Any] = Body(...),
                       "kyc.reviewed_at": now, "kyc.reviewed_by": current_user["id"], "kyc_verified": False}
         title, msg, ntype = "KYC needs attention", f"Your KYC was not approved. Reason: {reason}", "warning"
     await db.users.update_one({"id": user_id}, {"$set": set_fields})
-    await notify_user(user_id, title, msg, link="/settings", ntype=ntype, email=True)
+    await notify_user(user_id, title, msg, link="/kyc", ntype=ntype, email=True, critical=True)
     await log_admin_action(current_user, f"kyc.{action}", target_type="user", target_id=user_id)
     return {"success": True, "status": set_fields["kyc.status"]}
 
@@ -19314,6 +19289,9 @@ async def live_revision(current_user: dict = Depends(get_current_user)):
 
 from live_updates import LiveUpdatesMiddleware
 app.add_middleware(LiveUpdatesMiddleware, database=lambda: db)
+
+from account_email import make_email_router
+api_router.include_router(make_email_router(lambda: db, get_current_user, send_email, create_token))
 
 from support_tickets import make_support_router
 api_router.include_router(make_support_router(lambda: db, get_current_user, get_deal_context, notify_user, notify_admins))

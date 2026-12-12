@@ -140,3 +140,11 @@ plus the business decisions confirmed in this chat. Chat decisions take preceden
 - Mongo indexes are installed by the existing startup index task. Run the application
   normally to start the sales reminder/recovery loop. Existing sales staff do not
   need a migration: their referral code is created on first opening the workspace.
+
+## Connected Sales validation — December 12, 2026
+
+- `tests/test_sales_http_flow.py` exercises the actual FastAPI app with JWT logins, referral signup, approval, wallet order creation, genuine Razorpay SDK HMAC verification, repeat verification, 5% earnings, future rate changes, ownership transfer, and external payout recording. Storage, gateway order creation and outbound notifications are isolated; no money moves.
+- A ₹10,000 recharge creates ₹500 earnings. A later ₹5,000 recharge at 8% adds ₹400. After reassignment, a ₹2,500 recharge earns the new salesperson ₹200. Old earnings stay with the original salesperson; recording an external ₹500 payment leaves ₹400 unpaid. Bonus credits never earn commission.
+- Invalid signatures create no credit or earnings. Found that the unfinished Cashfree client-verification and webhook handlers accepted unverified claims. Both now reject with 503 until authenticated gateway verification is implemented, preventing false wallet credits and commissions. Cashfree remains unsupported; this does not constitute a completed Cashfree integration.
+- 32 backend cases passed across Sales, connected HTTP flow and isolated wallet regressions. Five Sales component tests passed. Browser checks passed Executive desktop/phone, Manager desktop and Super Admin phone; web and app-mode referral links autofill the neutral “Referral code (optional)” field below the password.
+- These latest fixes are local and have not been deployed. Live gateway settlement, external transfers, and physical mobile devices were not tested.
