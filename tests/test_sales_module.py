@@ -58,6 +58,26 @@ def transaction(tx='tx1', owner='brand', **fields):
         'amount': 10000, 'bonus_amount': 1000, 'completed_at': sales.now(), **fields}
 
 
+async def test_referral_names_ignore_account_names_and_refresh_from_business_profile(desk):
+    db, _, client, _, _, _ = desk
+    row = {'id': 'unnamed-brand', 'role': 'business', 'email': 'new@example.com',
+        'phone': '9999999999', 'nickname': 'Karan11', 'full_name': 'Karan',
+        'created_at': sales.now(), **await sales.referral_fields(db, 'ALICE', 'business')}
+    await db.users.insert_one(dict(row))
+    await sales.link_referral_brand(db, row)
+    saved = await db.sales_leads.find_one({'brand_id': row['id']})
+    assert saved['brand_name'] == 'Brand name pending'
+    assert saved['email'] == row['email']
+    assert saved['phone'] == row['phone']
+    # Existing referrals may still contain a nickname captured at signup.
+    await db.sales_leads.update_one({'id': saved['id']}, {'$set': {'brand_name': 'Karan11'}})
+    response = (await client.get('/sales/workspace')).json()
+    assert response['leads'][0]['brand_name'] == 'Brand name pending'
+    await db.users.update_one({'id': row['id']}, {'$set': {'profile.business_name': 'Acme'}})
+    response = (await client.get('/sales/workspace')).json()
+    assert response['leads'][0]['brand_name'] == 'Acme'
+
+
 async def test_sales_and_manager_scopes_are_enforced_on_reads_and_writes(desk):
     db, actor, client, users, _, _ = desk
     mine = (await lead(client)).json()['lead']

@@ -52,6 +52,10 @@ def name(user):
     return user.get('full_name') or user.get('nickname') or user.get('email', 'Sales')
 
 
+def referral_brand_name(brand):
+    return ((brand.get('profile') or {}).get('business_name') or brand.get('business_name') or '').strip() or 'Brand name pending'
+
+
 def clean_date(value):
     if not value:
         return None
@@ -297,7 +301,7 @@ async def link_referral_brand(db, brand):
     else:
         stamp = brand.get('sales_assigned_at') or now()
         await db.sales_leads.update_one({'_id': 'referral:' + brand['id']}, {'$setOnInsert': {
-            'id': 'referral:' + brand['id'], 'brand_id': brand['id'], 'brand_name': (brand.get('profile') or {}).get('business_name') or name(brand),
+            'id': 'referral:' + brand['id'], 'brand_id': brand['id'], 'brand_name': referral_brand_name(brand),
             'email': brand.get('email', ''), 'phone': brand.get('phone_full') or brand.get('phone', ''),
             'website': (brand.get('profile') or {}).get('website', ''), **ident,
             'salesperson_id': brand['salesperson_id'], 'source': 'referral', 'status': 'signed_up',
@@ -398,7 +402,7 @@ async def reassign(db, actor, lead, target, reason):
 
 async def enrich_leads(db, rows):
     brands = {b['id']: b for b in await db.users.find({'id': {'$in': [r.get('brand_id') for r in rows if r.get('brand_id')]}},
-        {'_id': 0, 'id': 1, 'approval_status': 1, 'balance': 1, 'sales_last_seen_at': 1, 'sales_last_follow_up': 1, 'sales_discount_percent': 1}).to_list(None)}
+        {'_id': 0, 'id': 1, 'profile.business_name': 1, 'business_name': 1, 'approval_status': 1, 'balance': 1, 'sales_last_seen_at': 1, 'sales_last_follow_up': 1, 'sales_discount_percent': 1}).to_list(None)}
     ids = list(brands)
     campaigns = await db.campaigns.find({'business_id': {'$in': ids}}, {'_id': 0, 'business_id': 1, 'status': 1, 'bids': 1}).to_list(None) if ids else []
     transactions = await db.payment_transactions.find({'user_id': {'$in': ids}, 'purpose': 'wallet_recharge', 'status': 'success', 'wallet_credited': True},
@@ -409,6 +413,8 @@ async def enrich_leads(db, rows):
         row['salesperson_name'] = owners.get(row['salesperson_id'], 'Sales')
         b = brands.get(row.get('brand_id'))
         if b:
+            if row['id'].startswith('referral:'):
+                row['brand_name'] = referral_brand_name(b)
             tx = [t for t in transactions if t['user_id'] == b['id']]
             bc = [c for c in campaigns if c['business_id'] == b['id']]
             status = 'signed_up'
