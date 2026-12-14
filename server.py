@@ -59,6 +59,7 @@ import admin_caps
 import sales_module as sales
 from portfolio_helpers import creator_portfolio, creator_delivery_days
 from notification_links import notification_email_url
+from notification_audience import link_audience, audience_filter
 from review_helpers import received_review_query, review_summary
 from notification_context import enrich_notification_context
 
@@ -1762,13 +1763,19 @@ async def _email_category_allowed(user: dict, category: Optional[str]) -> bool:
     return True
 
 
-async def notify_user(user_id: str, title: str, message: str, link: Optional[str] = None, ntype: str = "info", email: bool = False, critical: bool = False, category: Optional[str] = None, email_subject: Optional[str] = None, email_html: Optional[str] = None, notification_id: Optional[str] = None, context: Optional[dict] = None):
+async def notify_user(user_id: str, title: str, message: str, link: Optional[str] = None, ntype: str = "info", email: bool = False, critical: bool = False, category: Optional[str] = None, email_subject: Optional[str] = None, email_html: Optional[str] = None, notification_id: Optional[str] = None, context: Optional[dict] = None, audience_role: Optional[str] = None):
     """Send an in-app notification to a single user. Set email=True to ALSO send an
     email (best-effort - a mail failure never breaks the in-app notification/action).
     Set critical=True for SLA/security emails that must bypass quiet hours + prefs.
     Set category to honor the recipient's per-category email preference.
     email_subject / email_html (set by notify_event) override the email's subject and
     body; they default to the notification's title and message."""
+    audience_role = audience_role or link_audience(link)
+    if audience_role:
+        recipient = await db.users.find_one({"id": user_id}, {"_id": 0, "role": 1})
+        if recipient and recipient.get('role') and recipient['role'] != audience_role:
+            logger.warning("Skipped %s notification for recipient with role %s", audience_role, recipient['role'])
+            return
     notification = {
         "id": notification_id or str(uuid.uuid4()),
         "user_id": user_id,
@@ -1782,6 +1789,8 @@ async def notify_user(user_id: str, title: str, message: str, link: Optional[str
         "created_by": "system",
     }
     notification['_context'] = context or {}
+    if audience_role:
+        notification['audience_role'] = audience_role
     await enrich_notification_context(db, [notification])
     message = notification['message']
     if email_html is not None and notification.get('context_label'):
@@ -1926,6 +1935,9 @@ async def notify_event(user_id: str, event: str, ctx: Optional[dict] = None, **k
     """notify_user() for a registered NOTIF_EVENTS key: wording comes from the admin's
     saved override if there is one, else the default above. kw = link/ntype/category/critical."""
     ev = NOTIF_EVENTS[event]
+    audience = {'Brand': 'business', 'Creator': 'creator'}.get(ev['to'])
+    if audience:
+        kw['audience_role'] = audience
     o = await db.notification_templates.find_one({"key": event}, {"_id": 0}) or {}
     ctx = ctx or {}
     title = _fill(o.get("title") or ev["title"], ctx)
@@ -3403,7 +3415,7 @@ def normalize_revision_tracker(work: Optional[dict], response: Optional[dict],
         "accepted_changes": (response or {}).get('accepted_changes') or []
     }
 
-def compute_deal_state(campaign: dict, shipment: Optional[dict], receipt: dict, work: Optional[dict], escrow: Optional[dict], action_cards: List[dict], invitation_pending: bool = False) -> dict:
+def compute_deal_state(campaign: dict, shipment: Optional[dict], receipt: dict, work: Optional[dict], escrow: Optional[dict], action_cards: List[dict], invitation_pending: bool = False, invitation_party: str = "creator") -> dict:
     # The campaign-level `status` fallbacks below predate multi-creator hiring and
     # were written for a single shared deal. On a multi-creator brief that field is
     # one shared string for the whole campaign, so trusting it here would show
@@ -3430,7 +3442,9 @@ def compute_deal_state(campaign: dict, shipment: Optional[dict], receipt: dict, 
         # A private brief the creator has not accepted or declined yet is NOT a deal in progress:
         # without this it fell through to "Received - Content in Progress" and offered
         # "Submit raw video" before anything was agreed.
-        state, party, action = "Awaiting Creator Response", "creator", "Accept or decline the brief"
+        party = invitation_party
+        state = "Awaiting Brand Response" if party == "brand" else "Awaiting Creator Response"
+        action = "Waiting for the brand to respond to your counteroffer" if party == "brand" else "Accept or decline the brief"
         started = campaign.get('created_at')
     elif damaged:
         state, party, action = "Damaged/Wrong Product Reported", "brand", "Resolve damage report"
@@ -3680,15 +3694,37 @@ async def get_deal_context(deal_id: str, current_user: dict) -> dict:
         "revision_history": revision_history
     }
 
-async def private_invitation_pending(campaign: dict) -> bool:
-    """True while a private brief's invitation card is still waiting for the creator's answer."""
+def private_offer_context(campaign: dict, cards: list) -> dict:
+    """Countering an invitation does not accept it or unlock production."""
+    if campaign.get("visibility") != PRIVATE_VISIBILITY or campaign.get("counter_accepted"):
+        return {}
+    invitations = [c for c in cards if c.get("type") == "private_invitation"]
+    if any(c.get("status") in ("accept", "accepted") for c in invitations):
+        return {}  # An accepted invite wins over duplicate open deliveries.
+    if not any(c.get("status") in ("open", "pending", "counter") for c in invitations):
+        return {}
+    offers = sorted(cards, key=lambda c: c.get("created_at") or "", reverse=True)
+    latest = next((c for c in offers if c.get("status") in ("open", "pending", "counter")), None)
+    if not latest:
+        return {}
+    sender_is_brand = latest.get("sender_id") not in selected_creator_ids(campaign)
+    # On an open offer the recipient answers; after Counter the original sender answers.
+    brand_turn = sender_is_brand if latest.get("status") == "counter" else not sender_is_brand
+    return {"pending": True, "party": "brand" if brand_turn else "creator",
+            "is_counter": latest.get("type") == "counter_offer" or latest.get("status") == "counter",
+            "card": latest if latest.get("status") in ("open", "pending") else None}
+
+async def private_offer_for_campaign(campaign: dict) -> dict:
     if campaign.get("visibility") != PRIVATE_VISIBILITY:
-        return False
-    # An accepted invitation settles it: a second, still-open card for the same brief (a duplicate delivery)
-    # must not keep showing "Accept or decline" on a deal the creator already accepted.
-    statuses = {c.get("status") for c in await db.chat_action_cards.find(
-        {"deal_id": campaign.get("id"), "type": "private_invitation"}, {"_id": 0, "status": 1}).to_list(None)}
-    return not statuses & {"accept", "accepted"} and bool(statuses & {"open", "pending"})
+        return {}
+    cards = await db.chat_action_cards.find(
+        {"deal_id": campaign.get("id"), "type": {"$in": ["private_invitation", "counter_offer"]}},
+        {"_id": 0}).to_list(None)
+    return private_offer_context(campaign, cards)
+
+
+async def private_invitation_pending(campaign: dict) -> bool:
+    return bool((await private_offer_for_campaign(campaign)).get("pending"))
 
 
 async def build_deal_response(context: dict, viewer: dict) -> dict:
@@ -3698,8 +3734,9 @@ async def build_deal_response(context: dict, viewer: dict) -> dict:
     campaign = await with_creator_deadline(campaign, creator['id'])
     normalized_shipment = normalize_shipment(campaign, context['shipment'])
     normalized_receipt = normalize_receipt(context['shipment'], context['receipt'])
+    private_offer = await private_offer_for_campaign(campaign)
     state = compute_deal_state(campaign, context['shipment'], normalized_receipt, context['work'], context['escrow'], context['action_cards'],
-                               invitation_pending=await private_invitation_pending(campaign))
+                               invitation_pending=bool(private_offer.get("pending")), invitation_party=private_offer.get("party", "creator"))
     escrow = normalize_escrow(context['escrow'], context['my_bid'], state['current_state'])
     content_submission = normalize_content_submission(campaign, context['content_versions'], context['work'])
     # Watermark gating: a brand viewer only sees raw originals once the work is
@@ -3871,6 +3908,7 @@ async def build_deal_response(context: dict, viewer: dict) -> dict:
             "unread_count": unread_count
         },
         "action_cards": context['action_cards'],
+        "private_offer": private_offer,
         "unread_count": unread_count,
         "can_submit_content": can_submit_content,
         "edit_flow": edit_flow,
@@ -10564,6 +10602,8 @@ async def ensure_ready_for_content(campaign: dict, creator_id: Optional[str] = N
     On a multi-creator brief, creator_id scopes the shipment/receipt check to that
     one creator's own delivery - omitted, it falls back to the whole campaign
     (single-creator behaviour)."""
+    if await private_invitation_pending(campaign):
+        raise HTTPException(status_code=409, detail="Accept the private brief terms before submitting content. A pending counteroffer must be accepted first.")
     await ensure_not_disputed(campaign['id'], creator_id)
     if campaign.get('requires_shipment'):
         shipment = await find_shipment(campaign['id'], creator_id) if creator_id else await db.shipments.find_one({"campaign_id": campaign['id']}, {"_id": 0})
@@ -11861,11 +11901,11 @@ async def creator_deal_summaries(campaigns: List[dict], creator_id: str, *, sett
     # Only private briefs can be waiting on an answer, so public lists cost no extra read.
     private_ids = [c["id"] for c in campaigns if c.get("visibility") == PRIVATE_VISIBILITY]
     invite_cards = await db.chat_action_cards.find(
-        {"deal_id": {"$in": private_ids}, "type": "private_invitation", "status": {"$in": ["open", "pending", "accept", "accepted"]}},
-        {"_id": 0, "deal_id": 1, "status": 1}).to_list(None) if private_ids else []
-    # Same rule as private_invitation_pending: an accepted card settles the brief even if a duplicate is still open.
-    accepted_invites = {c["deal_id"] for c in invite_cards if c.get("status") in ("accept", "accepted")}
-    pending_invites = {c["deal_id"] for c in invite_cards if c.get("status") in ("open", "pending")} - accepted_invites
+        {"deal_id": {"$in": private_ids}, "type": {"$in": ["private_invitation", "counter_offer"]}},
+        {"_id": 0, "deal_id": 1, "status": 1, "type": 1, "sender_id": 1, "created_at": 1}).to_list(None) if private_ids else []
+    offers_by_campaign = {}
+    for card in invite_cards:
+        offers_by_campaign.setdefault(card["deal_id"], []).append(card)
     def grouped(rows):
         result = {}
         for row in rows:
@@ -11885,8 +11925,9 @@ async def creator_deal_summaries(campaigns: List[dict], creator_id: str, *, sett
         receipt = own(receipt_by_campaign, campaign, fallback=True)
         own_cards = [card for card in cards_by_campaign.get(campaign["id"], [])
                      if not card.get("creator_id") or card.get("creator_id") == creator_id]
+        private_offer = private_offer_context(campaign, offers_by_campaign.get(campaign["id"], []))
         state = compute_deal_state(campaign, shipment, normalize_receipt(shipment, receipt), work, escrow, own_cards,
-                                   invitation_pending=campaign.get("visibility") == PRIVATE_VISIBILITY and campaign["id"] in pending_invites)
+                                   invitation_pending=bool(private_offer.get("pending")), invitation_party=private_offer.get("party", "creator"))
         bid = next((b for b in campaign.get("bids", []) if b.get("creator_id") == creator_id), None)
         brand = brand_by_id.get(campaign.get("business_id")) or {}
         profile = brand.get("profile") or {}
@@ -11901,6 +11942,7 @@ async def creator_deal_summaries(campaigns: List[dict], creator_id: str, *, sett
             "escrow": normalize_escrow(escrow, bid, state["current_state"]),
             "my_bid": {"amount": bid.get("amount")} if bid else None,
             **state,
+            "private_offer": {key: value for key, value in private_offer.items() if key != "card"},
         })
     return rows
 
@@ -16942,6 +16984,7 @@ async def _recover_address_notifications_safely(current_user: dict):
 
 def notification_query(user, unread=False):
     query = {"user_id": user["id"]}
+    query.update(audience_filter(user.get('role'), NOTIF_EVENTS))
     if unread:
         query["read"] = False
     if user.get("role") == UserRole.BUSINESS:
@@ -17180,6 +17223,8 @@ async def create_notification(
     current_user: dict = Depends(get_current_user)
 ):
     """Create a notification for a specific user (internal use)"""
+    if current_user.get('role') not in OPS_ROLES:
+        raise HTTPException(status_code=403, detail="Only the platform team can create notifications for other users")
     notification_doc = {
         "id": str(uuid.uuid4()),
         "user_id": user_id,
