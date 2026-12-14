@@ -685,3 +685,29 @@ async def test_new_prospect_discount_is_not_bound_to_a_shared_email_domain(desk)
     intended = {'id': 'intended', 'role': 'business', 'email': 'owner@acme.io'}
     fields = await sales.referral_fields(db, approval['discount_code'], 'business', intended)
     assert fields['salesperson_id'] == 'alice'
+
+
+async def test_analytics_combines_date_source_person_and_inclusive_indian_dates(desk):
+    db, actor, client, users, _, _ = desk
+    for uid, source, stamp, amount in [('alice', 'referral', '2026-12-13T18:30:00+00:00', 100), ('bob', 'event', '2026-12-14T18:29:59+00:00', 200), ('alice', 'event', '2026-12-14T18:30:00+00:00', 300)]:
+        key = uid + str(amount)
+        await db.sales_leads.insert_one({'id': key, 'brand_id': key, 'brand_name': key, 'salesperson_id': uid, 'source': source, 'status': 'submitted', 'created_at': stamp})
+        await db.sales_commissions.insert_one({'id': key, 'brand_id': key, 'salesperson_id': uid, 'kind': 'commission', 'recharge_value': amount, 'recharge_amount': amount, 'commission_amount': amount * .05, 'created_at': stamp})
+    become(actor, users, 'root')
+    query = {'period': 'custom', 'from_date': '2026-12-14', 'to_date': '2026-12-14'}
+    result = (await client.get('/sales/analytics', params=query)).json()
+    assert sum(row['recharge_value'] for row in result['leaderboard']) == 300
+    assert result['funnel']['submitted'] == 2
+    assert result['sales_commission_cost'] == 15
+    filtered = (await client.get('/sales/analytics', params={**query, 'source': 'referral', 'salesperson_id': 'alice'})).json()
+    assert filtered['leaderboard'][0]['recharge_value'] == 100
+    assert filtered['funnel']['submitted'] == 1
+    assert set(filtered['sources']) == {'referral'}
+    assert filtered['sales_commission_cost'] == 5
+    all_time = (await client.get('/sales/analytics', params={'period': 'all_time'})).json()
+    assert all_time['funnel']['submitted'] == 3
+    assert sum(row['recharge_value'] for row in all_time['leaderboard']) == 600
+    for dates in [{'from_date': 'bad', 'to_date': '2026-12-14'}, {'from_date': '2026-12-15', 'to_date': '2026-12-14'}, {}]:
+        assert (await client.get('/sales/analytics', params={'period': 'custom', **dates})).status_code == 400
+    become(actor, users, 'manager')
+    assert 'sales_commission_cost' not in (await client.get('/sales/analytics', params=query)).json()

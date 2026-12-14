@@ -914,7 +914,9 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
         return {'success': True}
 
     @router.get('/analytics')
-    async def analytics(period: Literal['weekly', 'monthly', 'quarterly'] = 'monthly', salesperson_id: Optional[str] = None, user: dict = Depends(leader)):
+    async def analytics(period: Literal['weekly', 'monthly', 'quarterly', 'all_time', 'custom'] = 'monthly',
+                        salesperson_id: Optional[str] = None, source: Optional[Literal['past_client', 'cold_outreach', 'referral', 'event']] = None,
+                        from_date: Optional[str] = None, to_date: Optional[str] = None, user: dict = Depends(leader)):
         db = get_db()
         stamp = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=5, minutes=30)))
         start = stamp.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -927,8 +929,26 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
         scope = await scoped(db, user)
         if salesperson_id:
             scope = {'$and': [scope, {'salesperson_id': salesperson_id}]}
-        entries = await db.sales_commissions.find({**scope, 'created_at': {'$gte': start.astimezone(timezone.utc).isoformat()}}, {'_id': 0}).to_list(None)
-        leads = await db.sales_leads.find(scope, {'_id': 0}).to_list(None)
+        date_scope = {} if period == 'all_time' else {'$gte': start.astimezone(timezone.utc).isoformat()}
+        if period == 'custom':
+            try:
+                zone = timezone(timedelta(hours=5, minutes=30))
+                begin = datetime.strptime(from_date or '', '%Y-%m-%d').replace(tzinfo=zone)
+                end = datetime.strptime(to_date or '', '%Y-%m-%d').replace(tzinfo=zone)
+            except ValueError:
+                raise HTTPException(400, 'Choose valid From and To dates')
+            if begin > end:
+                raise HTTPException(400, 'From date must be on or before To date')
+            date_scope = {'$gte': begin.astimezone(timezone.utc).isoformat(),
+                          '$lt': (end + timedelta(days=1)).astimezone(timezone.utc).isoformat()}
+        lead_query = {'$and': [scope, *([{'source': source}] if source else []),
+                              *([{'created_at': date_scope}] if date_scope else [])]}
+        entry_conditions = [scope, *([{'created_at': date_scope}] if date_scope else [])]
+        if source:
+            source_leads = await db.sales_leads.find({'source': source, 'brand_id': {'$exists': True}}, {'brand_id': 1}).to_list(None)
+            entry_conditions.append({'brand_id': {'$in': [lead['brand_id'] for lead in source_leads]}})
+        entries = await db.sales_commissions.find({'$and': entry_conditions}, {'_id': 0}).to_list(None)
+        leads = await db.sales_leads.find(lead_query, {'_id': 0}).to_list(None)
         await enrich_leads(db, leads)
         ranking = {}
         for row in entries:
@@ -958,7 +978,7 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
             result['sales_commission_cost'] = money(sum(e['commission_amount'] for e in entries))
             result['commission_cost_per_recharging_brand'] = money(result['sales_commission_cost'] / acquired) if acquired else 0
             # This is commission-based acquisition cost; no marketing-cost data is invented.
-        await audit(db, user, 'analytics.viewed', after={'period': period, 'salesperson_id': salesperson_id})
+        await audit(db, user, 'analytics.viewed', after={'period': period, 'salesperson_id': salesperson_id, 'source': source, 'from_date': from_date, 'to_date': to_date})
         return result
 
     @router.post('/assets')
