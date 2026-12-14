@@ -58,6 +58,7 @@ from campaign_helpers import (
 import admin_caps
 import sales_module as sales
 from portfolio_helpers import creator_portfolio
+from notification_links import notification_email_url
 from review_helpers import received_review_query, review_summary
 from notification_context import enrich_notification_context
 
@@ -881,9 +882,9 @@ def _email_button(label: str, path: str = "/auth") -> str:
     """Primary CTA button for transactional emails. `path` is appended to
     FRONTEND_URL unless it is already an absolute URL."""
     base = (os.environ.get("FRONTEND_URL") or "https://www.ugcad.io").rstrip("/")
-    url = path if str(path).startswith("http") else f"{base}{path}"
+    url = notification_email_url(path, base)
     return (
-        f'<p style="margin:26px 0 0;"><a href="{url}" '
+        f'<p style="margin:26px 0 0;"><a href="{html.escape(url, quote=True)}" '
         'style="background:#07074e;color:#ffffff;padding:13px 26px;border-radius:8px;'
         'text-decoration:none;font-weight:600;display:inline-block;font-size:15px;">'
         f'{label}</a></p>'
@@ -1688,9 +1689,9 @@ FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://www.ugcad.io")
 def _notification_email_html(title: str, message: str, link: Optional[str], name: Optional[str]) -> str:
     cta = ""
     if link:
-        url = link if str(link).startswith("http") else f"{FRONTEND_URL}{link}"
+        url = notification_email_url(link, os.environ.get("FRONTEND_URL") or FRONTEND_URL)
         cta = (
-            f'<p style="margin:24px 0"><a href="{url}" '
+            f'<p style="margin:24px 0"><a href="{html.escape(url, quote=True)}" '
             'style="background:#07074e;color:#fff;padding:12px 22px;border-radius:8px;'
             'text-decoration:none;font-weight:600;display:inline-block">Open UGCad.io</a></p>'
         )
