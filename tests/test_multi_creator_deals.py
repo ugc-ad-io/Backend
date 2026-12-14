@@ -262,6 +262,25 @@ def _activity(env, tok, creator_id=None):
     return [e.get("message") for e in (row.get("activity_feed") or [])]
 
 
+@pytest.mark.parametrize('tracking,expected', [({}, False), ({'tracking_id': 'AWB123', 'status': 'shipped'}, True)])
+def test_address_only_shipment_does_not_invent_tracking_activity(env, tracking, expected):
+    env.run(env.db.shipments.insert_one({
+        'campaign_id': 'mc1', 'creator_id': env.a, 'status': 'ready_to_ship',
+        'delivery_address': {'line1': 'Saved address'}, 'updated_at': server.now_iso(), **tracking,
+    }))
+    messages = _activity(env, env.a_t)
+    assert ('Shipment tracking was uploaded.' in messages) is expected
+
+
+def test_legacy_receive_endpoint_rejects_receipt_before_shipping(env):
+    env.run(env.db.campaigns.update_one({'id': 'mc1'}, {'$set': {'requires_shipment': True}}))
+    env.run(env.db.shipments.insert_one({'campaign_id': 'mc1', 'creator_id': env.a, 'status': 'ready_to_ship'}))
+    response = env.call('POST', '/shipment/receive', env.a_t, json={'campaign_id': 'mc1', 'unboxing_video': '/video.mp4'})
+    assert response.status_code == 400
+    assert 'hasn\'t shipped' in response.json()['detail']
+    assert env.run(env.db.deal_receipts.count_documents({})) == 0
+
+
 def test_per_creator_events_are_tagged_and_do_not_cross_over(env):
     env.call("POST", f"/deals/{env.deal_id(env.b)}/dispute", env.brand_t, json={"message": "Wrong product."})
     rows = env.run(env.db.deal_activity.find({"campaign_id": "mc1"}).to_list(20))

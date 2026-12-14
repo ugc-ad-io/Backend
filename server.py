@@ -3241,7 +3241,8 @@ def normalize_shipment(campaign: dict, shipment: Optional[dict]) -> dict:
         "courier_status": status_map.get(raw_status, raw_status),
         "expected_delivery_at": shipment.get('expected_delivery_at') or shipment.get('expected_delivery'),
         # Surfaced so the brand/creator progress trackers can date the "Product Shipped" step.
-        "shipped_at": shipment.get('shipped_at') or shipment.get('updated_at'),
+        "shipped_at": (shipment.get('shipped_at') or shipment.get('updated_at'))
+        if raw_status in ('shipped', 'in_transit', 'delivered', 'received') else None,
         "delivered_at": shipment.get('delivered_at'),
         # Booleans ONLY — never the addresses themselves, so masked shipping still holds.
         # The deal room needs these to know the creator has already confirmed; without them
@@ -3744,7 +3745,8 @@ async def build_deal_response(context: dict, viewer: dict) -> dict:
     activity_feed = context['activity'] or []
     if not activity_feed:
         activity_feed = []
-        if context['shipment']:
+        if any((context.get('shipment') or {}).get(key) for key in
+               ('tracking_id', 'tracking_number', 'courier_tracking_url', 'tracking_url')):
             activity_feed.append({
                 "id": f"{campaign['id']}-shipment",
                 "timestamp": context['shipment'].get('updated_at') or campaign.get('work_started_at'),
@@ -4570,6 +4572,8 @@ def _portfolio_video_url(item: Any) -> str:
         if not isinstance(url, str) or not (url.startswith("http") or url.startswith("/")):
             return False
         path = url.split("?", 1)[0].split("#", 1)[0].lower()
+        if path.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif")):
+            return False
         return explicit_video or "/video/upload/" in path or path.endswith(
             (".mp4", ".mov", ".webm", ".m4v", ".avi", ".mkv", ".3gp")
         )
@@ -4612,11 +4616,7 @@ def creator_directory_public_view(creator: dict, deliverables_completed: int) ->
     profile = creator.get("profile") or {}
     portfolio_preview = ""
     portfolio_video = ""
-    for portfolio in (
-        creator.get("portfolio"),
-        profile.get("portfolio_items"),
-        profile.get("portfolio"),
-    ):
+    for portfolio in (creator_portfolio(creator),):
         items = portfolio if isinstance(portfolio, list) else [portfolio]
         for item in items:
             if not portfolio_preview:
@@ -4649,6 +4649,11 @@ def creator_directory_public_view(creator: dict, deliverables_completed: int) ->
     ) or ""
     raw_name = raw_name.strip().lstrip("@")
     display_name = raw_name.split()[0] if raw_name else ""
+    photos = list(dict.fromkeys(value for value in (
+        creator.get("profile_photo"), creator.get("profile_picture"),
+        profile.get("profile_photo"), profile.get("profile_picture"),
+        creator.get("avatar"), creator.get("avatar_url"), profile.get("avatar_url"), profile.get("avatar"),
+    ) if isinstance(value, str) and value.startswith(("https://", "http://", "/"))))
     return {
         "id": creator.get("id"),
         "public_creator_id": creator.get("public_creator_id") or "",
@@ -4662,7 +4667,8 @@ def creator_directory_public_view(creator: dict, deliverables_completed: int) ->
         "ugcad_approved": bool(creator.get("ugcad_approved")),
         "name": display_name,
         "nickname": creator.get("nickname") or "",
-        "profile_photo": first_non_empty(profile.get("profile_picture"), profile.get("profile_photo"), creator.get("profile_photo"), creator.get("profile_picture")),
+        "profile_photo": photos[0] if photos else "",
+        "profile_photos": photos,
         "primary_category": primary_category or "",
         "categories": creator_categories(creator, primary_category),
         "languages": compact_list(creator.get("languages"), profile.get("languages"), creator.get("content_languages"), profile.get("content_languages")),
@@ -8098,7 +8104,8 @@ async def enrich_bids_with_creator_names(campaigns: list) -> None:
     users = await db.users.find(
         {"id": {"$in": list(missing_ids)}},
         {"_id": 0, "id": 1, "nickname": 1, "full_name": 1, "business_name": 1,
-         "profile": 1, "profile_photo": 1, "profile_picture": 1, "portfolio": 1, "kyc_verified": 1},
+         "profile": 1, "profile_photo": 1, "profile_picture": 1, "avatar": 1,
+         "avatar_url": 1, "intro_video": 1, "portfolio": 1, "kyc_verified": 1},
     ).to_list(10000)
     name_by_id = {u.get("id"): person_display_name(u, u.get("nickname") or "Creator") for u in users}
     verified_by_id = {u.get("id"): bool(u.get("kyc_verified")) for u in users}
@@ -8107,6 +8114,7 @@ async def enrich_bids_with_creator_names(campaigns: list) -> None:
         for bid in (c.get("bids") or []):
             media = media_by_id.get(bid.get("creator_id"), {})
             bid["creator_photo"] = media.get("profile_photo", "")
+            bid["creator_photos"] = media.get("profile_photos", [])
             bid["portfolio_preview"] = media.get("portfolio_preview", "")
             bid["portfolio_video"] = media.get("portfolio_video", "")
             bid["creator_kyc_verified"] = verified_by_id.get(bid.get("creator_id"), False)
@@ -13993,6 +14001,10 @@ async def receive_shipment(data: ShipmentReceive, current_user: dict = Depends(g
 
     # A creator only ever acts on their own shipment — never trust a client-supplied id here.
     creator_id = current_user['id']
+    if campaign.get('requires_shipment'):
+        shipment = await find_shipment(data.campaign_id, creator_id) or {}
+        if (shipment.get('courier_status') or shipment.get('status')) not in ('shipped', 'in_transit', 'delivered', 'received'):
+            raise HTTPException(400, "The brand hasn't shipped the product yet. You can mark it received once it's on the way.")
     if await db.deal_receipts.find_one({"campaign_id": data.campaign_id, "creator_id": creator_id}):
         return {"message": "Shipment already marked as received"}
     claim = await db.deal_receipts.update_one(
