@@ -3072,6 +3072,30 @@ async def find_shipment(campaign_id: str, creator_id: Optional[str]) -> Optional
     return await db.shipments.find_one({"campaign_id": campaign_id, "creator_id": {"$in": [None, ""]}}, {"_id": 0})
 
 
+async def find_shipment_with_brand_details(campaign_id: str, creator_id: Optional[str]) -> dict:
+    """find_shipment, plus the brand's pickup address and product taken from another
+    creator's shipment on the same brief when this creator's has none. On a
+    multi-creator brief the brand ships the same product from the same pickup to every
+    creator, but its "Ship product" form fills in only one creator's shipment, so the
+    others stayed stuck on "Both parties must confirm their shipping addresses first"."""
+    sh = dict(await find_shipment(campaign_id, creator_id) or {})
+    product = sh.get("product") or {}
+    has_product = bool(product.get("description") and product.get("weight"))
+    if sh.get("pickup_address") and has_product:
+        return sh
+    sibling = await db.shipments.find_one(
+        {"campaign_id": campaign_id, "pickup_address.line1": {"$nin": [None, ""]},
+         "product.description": {"$nin": [None, ""]}, "product.weight": {"$gt": 0}},
+        {"_id": 0, "pickup_address": 1, "product": 1, "product_summary": 1})
+    if sibling:
+        if not sh.get("pickup_address"):
+            sh["pickup_address"] = sibling["pickup_address"]
+        if not has_product:
+            sh["product"] = sibling["product"]
+            sh["product_summary"] = sh.get("product_summary") or sibling.get("product_summary")
+    return sh
+
+
 # A brief can hire several creators, so one campaign now has one deal PER creator.
 # The deal id the UI shows is still "DEAL-####" for the first (or only) creator —
 # unchanged, so every existing single-creator deal keeps its id — and gains a
@@ -13461,14 +13485,16 @@ async def create_shipping_label(deal_id: str, data: ShipLabelRequest, current_us
 
 async def generate_saved_shipping_label(campaign: dict, creator_id: str):
     """Manifest confirmed deal details, without exposing the recipient to the brand."""
-    sh = await find_shipment(campaign["id"], creator_id) or {}
+    sh = await find_shipment_with_brand_details(campaign["id"], creator_id)
     if sh.get("tracking_number"):
         return {"tracking_number": sh["tracking_number"], "label_url": sh.get("label_url"),
                 "courier_name": sh.get("courier_name")}
     if not shipping_test_mode() and not delhivery_token():
         raise HTTPException(status_code=503, detail="Delhivery is not configured on the server")
-    if not sh.get("delivery_address") or not sh.get("pickup_address"):
-        raise HTTPException(status_code=400, detail="Both parties must confirm their shipping addresses first")
+    if not sh.get("delivery_address"):
+        raise HTTPException(status_code=400, detail="The creator has not confirmed their delivery address for this deal yet. Send them an address reminder.")
+    if not sh.get("pickup_address"):
+        raise HTTPException(status_code=400, detail="The brand has not submitted the pickup address and product details yet. Send them an address reminder.")
     product = sh.get("product") or {}
     if not product.get("description") or not product.get("weight"):
         raise HTTPException(status_code=400, detail="The brand must submit the product description and weight first")
@@ -13491,7 +13517,7 @@ async def generate_saved_shipping_label(campaign: dict, creator_id: str):
 
 
 async def auto_generate_shipping_label(campaign: dict, creator_id: str):
-    sh = await find_shipment(campaign["id"], creator_id) or {}
+    sh = await find_shipment_with_brand_details(campaign["id"], creator_id)
     if (not shipping_test_mode() and not delhivery_token()) or sh.get("tracking_number") or not all(
         sh.get(key) for key in ("pickup_address", "delivery_address", "product")
     ):
@@ -14149,7 +14175,7 @@ async def save_shipping_address(data: ShippingAddressSubmit, current_user: dict 
                 else resolve_shipment_creator_id(campaign, current_user, data.creator_id)
             creator = await db.users.find_one({"id": target_creator_id}, {"_id": 0, "profile": 1}) or {}
             creator_addr = (creator.get("profile") or {}).get("address")
-            sh = await find_shipment(data.campaign_id, target_creator_id) or {}
+            sh = await find_shipment_with_brand_details(data.campaign_id, target_creator_id)
             # The brand's side is their pickup address, submitted via the "Ship Product"
             # form and stored on the shipment — NOT on their profile.
             brand_addr = sh.get("pickup_address")
@@ -18866,7 +18892,7 @@ async def admin_shipping_requests(current_user: dict = Depends(require_cap("mana
         # meant creators 2..N on the same brief never appeared in the ops queue at
         # all, so their shipments could never actually get fulfilled.
         for creator_id in selected_creator_ids(c):
-            sh = await find_shipment(cid, creator_id) or {}
+            sh = await find_shipment_with_brand_details(cid, creator_id)
             ship_status = sh.get("courier_status") or sh.get("status") or "pending"
             creator = await db.users.find_one({"id": creator_id}, {"_id": 0, "id": 1, "role": 1, "kyc": 1, "phone": 1, "phone_number": 1, "nickname": 1, "profile": 1, "full_name": 1, "business_name": 1, "name": 1, "username": 1, "email": 1}) or {}
             creator_account_addr = account_address_for(creator)
@@ -18900,6 +18926,8 @@ async def admin_shipping_requests(current_user: dict = Depends(require_cap("mana
                 # True until the creator has confirmed the address for this deal (the ops
                 # address above is then the one from their account, shown so it isn't blank).
                 "awaiting_creator_address": not bool(sh.get("delivery_address")),
+                # True until the brand has submitted pickup + product for this brief.
+                "awaiting_brand_details": not (sh.get("pickup_address") and (sh.get("product") or {}).get("weight")),
             })
     rows.sort(key=lambda r: r.get("requested_at") or "")
     return rows
@@ -18912,7 +18940,7 @@ async def admin_remind_shipping_address(campaign_id: str, creator_id: Optional[s
     if not campaign:
         raise HTTPException(status_code=404, detail="Deal not found")
     target = resolve_shipment_creator_id(campaign, current_user, creator_id)
-    shipment = await find_shipment(campaign_id, target) or {}
+    shipment = await find_shipment_with_brand_details(campaign_id, target)
     recipients = []
     if not shipment.get("pickup_address"):
         recipients.append((campaign['business_id'], "/dashboard/business/shipments"))
