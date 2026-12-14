@@ -3994,7 +3994,7 @@ async def signup(data: SignupRequest):
         user_doc["level"] = cf.DEFAULT_CREATOR_LEVEL
         user_doc["handle_locked"] = False
 
-    user_doc.update(await sales.referral_fields(db, data.referral_code, data.role))
+    user_doc.update(await sales.referral_fields(db, data.referral_code, data.role, user_doc))
     await db.users.insert_one(user_doc)
     await sales.link_referral_brand(db, user_doc)
     token = create_token(user_id, data.email, data.role)
@@ -4179,7 +4179,7 @@ async def google_auth(data: GoogleAuthRequest, totp_token: Optional[str] = None)
             user_doc["level"] = cf.DEFAULT_CREATOR_LEVEL
             user_doc["handle_locked"] = False
 
-        user_doc.update(await sales.referral_fields(db, data.referral_code, role))
+        user_doc.update(await sales.referral_fields(db, data.referral_code, role, user_doc))
         await db.users.insert_one(user_doc)
         await sales.link_referral_brand(db, user_doc)
         user = user_doc
@@ -4387,7 +4387,7 @@ async def apple_auth(data: AppleAuthRequest, totp_token: Optional[str] = None):
             user_doc["level"] = cf.DEFAULT_CREATOR_LEVEL
             user_doc["handle_locked"] = False
 
-        user_doc.update(await sales.referral_fields(db, data.referral_code, role))
+        user_doc.update(await sales.referral_fields(db, data.referral_code, role, user_doc))
         await db.users.insert_one(user_doc)
         await sales.link_referral_brand(db, user_doc)
         user = user_doc

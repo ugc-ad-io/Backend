@@ -372,6 +372,10 @@ async def test_discounts_need_super_admin_and_reduce_platform_fee_only(desk):
     become(actor, users, 'root')
     assert (await client.post('/sales/discounts/' + requested['id'] + '/decision', json={'decision': 'approved'})).status_code == 200
     b = await db.users.find_one({'id': 'brand'})
+    assert sales.brand_fee_percent(b, 20) == 20
+    offer = await db.sales_discounts.find_one({'id': requested['id']})
+    await sales.redeem_discount_code(db, b, offer['discount_code'])
+    b = await db.users.find_one({'id': 'brand'})
     assert sales.brand_fee_percent(b, 20) == 18
     await sales.record_recharge(db, transaction())
     assert (await db.sales_commissions.find_one({}))['commission_amount'] == 500
@@ -400,6 +404,9 @@ async def test_discount_requests_reach_super_admin_and_survive_lead_removal(desk
     assert (await client.post('/sales/discounts/' + discount['id'] + '/decision', json={'decision': 'approved'})).status_code == 403
     become(actor, users, 'root')
     assert (await client.post('/sales/discounts/' + discount['id'] + '/decision', json={'decision': 'approved'})).status_code == 200
+    assert not (await db.users.find_one({'id': 'brand'})).get('sales_discount_percent')
+    approved = await db.sales_discounts.find_one({'id': discount['id']})
+    await sales.redeem_discount_code(db, await db.users.find_one({'id': 'brand'}), approved['discount_code'])
     assert (await db.users.find_one({'id': 'brand'}))['sales_discount_percent'] == 10
     assert await db.sales_alerts.count_documents({'user_id': requester, 'title': 'Discount approved'}) == 1
     assert notify.call_args.kwargs['link'] == '/dashboard/admin/sales?tab=approvals'
@@ -602,7 +609,12 @@ async def test_prospect_discount_before_signup(desk, requester, decision, signup
     if not signup_first:
         await brand(db, code=code)
     saved = await db.users.find_one({'id': 'brand'})
-    assert saved.get('sales_discount_percent', 0) == (10 if decision == 'approved' else 0)
+    assert saved.get('sales_discount_percent', 0) == 0
+    if decision == 'approved':
+        approved = await db.sales_discounts.find_one({'id': offer['id']})
+        actor.clear(); actor.update(saved)
+        assert (await client.post('/sales/brand-discount', json={'code': approved['discount_code'].lower()})).status_code == 200
+        assert (await client.get('/sales/brand-discount')).json()['discount_percent'] == 10
     assert (await db.sales_discounts.find_one({'id': offer['id']}))['brand_id'] == 'brand'
     # Repeated linking does not create another offer or alter commissions.
     await sales.link_referral_brand(db, saved)
@@ -620,10 +632,56 @@ async def test_prospect_offer_signup_before_approval_and_unrelated_referral(desk
     assert (await client.post('/sales/discounts/' + offer['id'] + '/decision', json={'decision': 'approved'})).status_code == 200
     assert not (await db.users.find_one({'id': 'unrelated'})).get('sales_discount_percent')
     await brand(db)
+    assert not (await db.users.find_one({'id': 'brand'})).get('sales_discount_percent')
+    offer = await db.sales_discounts.find_one({'id': offer['id']})
+    with pytest.raises(HTTPException):
+        await sales.redeem_discount_code(db, await db.users.find_one({'id': 'unrelated'}), offer['discount_code'])
+    await sales.redeem_discount_code(db, await db.users.find_one({'id': 'brand'}), offer['discount_code'])
     assert (await db.users.find_one({'id': 'brand'}))['sales_discount_percent'] == 15
     become(actor, users, 'alice')
     next_offer = (await client.post('/sales/leads/' + item['id'] + '/discounts', json={'percent': 20, 'reason': 'New offer'})).json()
     become(actor, users, 'root')
     assert (await client.post('/sales/discounts/' + next_offer['id'] + '/decision', json={'decision': 'approved'})).status_code == 200
+    next_offer = await db.sales_discounts.find_one({'id': next_offer['id']})
+    await sales.redeem_discount_code(db, await db.users.find_one({'id': 'brand'}), next_offer['discount_code'])
+    await sales.redeem_discount_code(db, await db.users.find_one({'id': 'brand'}), offer['discount_code'])
     await sales.link_referral_brand(db, await db.users.find_one({'id': 'brand'}))
     assert (await db.users.find_one({'id': 'brand'}))['sales_discount_percent'] == 20
+
+
+async def test_legacy_approved_codes_are_backfilled_once_and_no_staff_can_redeem(desk):
+    db, actor, client, users, _, _ = desk
+    item = (await lead(client)).json()['lead']
+    await db.sales_discounts.insert_one({'id': 'legacy', 'lead_id': item['id'], 'salesperson_id': 'alice',
+        'requested_by': 'alice', 'percent': 21, 'status': 'approved', 'decided_by': 'root', 'created_at': sales.now()})
+    first = (await client.get('/sales/workspace')).json()['discounts'][0]
+    second = (await client.get('/sales/workspace')).json()['discounts'][0]
+    assert first['discount_code'] == second['discount_code']
+    assert first['discount_code'].startswith('UGCD')
+    assert (await client.post('/sales/brand-discount', json={'code': first['discount_code']})).status_code == 403
+    assert (await client.get('/sales/brand-discount')).status_code == 403
+    await brand(db, code='BOB', brand_id='wrong')
+    await db.users.update_one({'id': 'wrong'}, {'$set': {'email': 'wrong@acme.io'}})
+    actor.clear(); actor.update(await db.users.find_one({'id': 'wrong'}))
+    # Same phone is insufficient when the approved prospect has an email.
+    assert (await client.post('/sales/brand-discount', json={'code': first['discount_code']})).status_code == 400
+    assert (await client.post('/sales/brand-discount', json={'code': 'INVALID'})).status_code == 400
+    assert not (await db.users.find_one({'id': 'wrong'})).get('sales_discount_percent')
+
+
+async def test_new_prospect_discount_is_not_bound_to_a_shared_email_domain(desk):
+    db, actor, client, users, _, _ = desk
+    item = (await lead(client, phone='')).json()['lead']
+    offer = (await client.post('/sales/leads/' + item['id'] + '/discounts', json={'percent': 21, 'reason': 'Pitch'})).json()
+    become(actor, users, 'root')
+    approval = (await client.post('/sales/discounts/' + offer['id'] + '/decision', json={'decision': 'approved'})).json()
+    unrelated = {'id': 'colleague', 'role': 'business', 'email': 'colleague@acme.io', 'created_at': sales.now(),
+        **await sales.referral_fields(db, 'ALICE', 'business')}
+    await db.users.insert_one(unrelated)
+    await sales.link_referral_brand(db, unrelated)
+    assert (await db.sales_discounts.find_one({'id': offer['id']})).get('brand_id') is None
+    with pytest.raises(HTTPException):
+        await sales.redeem_discount_code(db, unrelated, approval['discount_code'])
+    intended = {'id': 'intended', 'role': 'business', 'email': 'owner@acme.io'}
+    fields = await sales.referral_fields(db, approval['discount_code'], 'business', intended)
+    assert fields['salesperson_id'] == 'alice'

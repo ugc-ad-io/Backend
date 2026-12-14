@@ -161,6 +161,10 @@ class DiscountInput(BaseModel):
         allow_inf_nan = False
 
 
+class DiscountCodeInput(BaseModel):
+    code: str = Field(min_length=1, max_length=80)
+
+
 class DecisionInput(BaseModel):
     decision: Literal['approved', 'rejected']
     notes: str = Field(default='', max_length=1000)
@@ -286,37 +290,92 @@ async def recipient(db, user, user_id):
     return row
 
 
-async def referral_fields(db, code, role):
-    """Called only before inserting a NEW brand. Login never changes attribution."""
+async def ensure_discount_code(db, offer):
+    if offer.get('status') != 'approved' or offer.get('discount_code'):
+        return offer
+    updated = await db.sales_discounts.find_one_and_update(
+        {'id': offer['id'], 'status': 'approved', 'discount_code': {'$exists': False}},
+        {'$set': {'discount_code': 'UGCD' + uuid.uuid4().hex[:16].upper()}}, return_document=ReturnDocument.AFTER)
+    return updated or await db.sales_discounts.find_one({'id': offer['id']})
+
+
+async def validate_discount_target(db, offer, brand):
+    if offer.get('brand_id'):
+        matches = offer['brand_id'] == brand.get('id')
+    else:
+        lead = await db.sales_leads.find_one({'id': offer['lead_id']}) or {}
+        email = str(offer.get('target_email') or lead.get('email') or '').strip().lower()
+        phone = offer.get('target_phone') or identity(lead).get('phone_key')
+        matches = email == str(brand.get('email') or '').strip().lower() if email else bool(phone and phone == identity(brand).get('phone_key'))
+    if not matches:
+        raise HTTPException(400, 'This discount code is approved for a different brand. Use the contact details supplied with the request.')
+
+
+async def redeem_discount_code(db, brand, code):
+    offer = await db.sales_discounts.find_one({'discount_code': str(code).strip().upper(), 'status': 'approved'})
+    if not offer:
+        raise HTTPException(400, 'Invalid or unapproved discount code')
+    await validate_discount_target(db, offer, brand)
+    if offer.get('redeemed_by') and offer['redeemed_by'] != brand['id']:
+        raise HTTPException(400, 'This discount code has already been used')
+    await db.sales_discounts.update_one({'id': offer['id'], 'redeemed_by': {'$exists': False},
+        '$or': [{'brand_id': None}, {'brand_id': brand['id']}]}, {'$set': {
+        'brand_id': brand['id'], 'redeemed_by': brand['id'], 'redeemed_at': now()}})
+    claimed = await db.sales_discounts.find_one({'id': offer['id'], 'redeemed_by': brand['id']})
+    if not claimed:
+        raise HTTPException(409, 'This discount code is no longer available')
+    # A retry of an older code must not replace a more recently activated offer.
+    latest = await db.sales_discounts.find_one({'redeemed_by': brand['id'], 'status': 'approved'},
+        sort=[('redeemed_at', -1)])
+    await db.users.update_one({'id': brand['id'], 'role': 'business'}, {'$set': {
+        'sales_discount_percent': latest['percent'], 'sales_discount_approved_by': latest['decided_by'],
+        'sales_discount_code': latest['discount_code']}})
+    return {'discount_percent': latest['percent'], 'discount_code': latest['discount_code'], 'active': True}
+
+
+async def referral_fields(db, code, role, brand=None):
     if role != 'business' or not code:
         return {}
-    owner = await db.users.find_one({'sales_referral_code': str(code).strip().upper(), 'role': 'admin',
-        'admin_role': {'$in': list(SALES_ROLES)}, 'banned': {'$ne': True}}, {'_id': 0})
+    code = str(code).strip().upper()
+    offer = await db.sales_discounts.find_one({'discount_code': code, 'status': 'approved'}) if code.startswith('UGCD') else None
+    if offer:
+        await validate_discount_target(db, offer, brand or {})
+        owner_query = {'id': offer['salesperson_id']}
+    else:
+        owner_query = {'sales_referral_code': code}
+    owner = await db.users.find_one({**owner_query, 'role': 'admin',
+        'admin_role': {'$in': SALES_ROLES}, 'banned': {'$ne': True}})
     if not owner:
-        raise HTTPException(400, 'This sales referral code is invalid or inactive')
+        raise HTTPException(400, 'This referral or discount code is invalid or inactive')
     stamp = now()
-    return {'salesperson_id': owner['id'], 'sales_referred_by': owner['id'], 'sales_referral_code_used': owner['sales_referral_code'],
+    return {'salesperson_id': owner['id'], 'sales_referred_by': owner['id'],
+            'sales_referral_code_used': owner.get('sales_referral_code'),
+            **({'sales_discount_code_used': code} if offer else {}),
             'sales_assigned_at': stamp, 'sales_last_follow_up': stamp,
             'sales_assignments': [{'salesperson_id': owner['id'], 'from_at': stamp, 'reason': 'Referral signup'}]}
 
 
-async def apply_lead_discounts(db, lead_id, brand_id):
-    # Bind prospect offers only after referral/contact matching has linked the lead.
-    await db.sales_discounts.update_many({'lead_id': lead_id, 'brand_id': None},
-        {'$set': {'brand_id': brand_id}})
-    approved = await db.sales_discounts.find_one({'brand_id': brand_id, 'status': 'approved'},
-        sort=[('decided_at', -1)])
-    if approved:
-        await db.users.update_one({'id': brand_id, 'role': 'business'}, {'$set': {
-            'sales_discount_percent': approved['percent'], 'sales_discount_approved_by': approved['decided_by']}})
+async def link_lead_discounts(db, lead_id, brand_id):
+    brand = await db.users.find_one({'id': brand_id, 'role': 'business'})
+    if not brand:
+        return
+    offers = await db.sales_discounts.find({'lead_id': lead_id, 'brand_id': None}).to_list(None)
+    for offer in offers:
+        try:
+            await validate_discount_target(db, offer, brand)
+        except HTTPException:
+            continue
+        await db.sales_discounts.update_one({'id': offer['id'], 'brand_id': None}, {'$set': {'brand_id': brand_id}})
 
 
 async def link_referral_brand(db, brand):
     if not brand.get('salesperson_id') or brand.get('role') != 'business':
         return
+    if brand.get('sales_discount_code_used') and not brand.get('sales_discount_code'):
+        await redeem_discount_code(db, brand, brand['sales_discount_code_used'])
     linked = await db.sales_leads.find_one({'brand_id': brand['id']})
     if linked:
-        await apply_lead_discounts(db, linked['id'], brand['id'])
+        await link_lead_discounts(db, linked['id'], brand['id'])
         return
     ident = identity({**(brand.get('profile') or {}), **brand})
     clauses = [{k: v} for k, v in ident.items() if v]
@@ -337,7 +396,7 @@ async def link_referral_brand(db, brand):
 
     linked = await db.sales_leads.find_one({'brand_id': brand['id']})
     if linked:
-        await apply_lead_discounts(db, linked['id'], brand['id'])
+        await link_lead_discounts(db, linked['id'], brand['id'])
 
 
 async def record_recharge(db, transaction):
@@ -475,6 +534,8 @@ async def ensure_sales_indexes(db):
         ('sales_leads', 'website_domain', {}), ('sales_leads', 'phone_key', {}),
         ('sales_commissions', [('salesperson_id', 1), ('created_at', -1)], {}),
         ('sales_commissions', 'transaction_id', {}),
+        ('sales_discounts', 'discount_code', {'unique': True, 'sparse': True}),
+        ('sales_discounts', 'lead_id', {}),
         ('sales_rates', 'effective_at', {}), ('sales_audit', [('target_id', 1), ('created_at', -1)], {}),
         ('sales_activities', [('lead_id', 1), ('created_at', -1)], {}),
         ('users', 'sales_referral_code', {'unique': True, 'sparse': True}),
@@ -546,6 +607,8 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
         discount_query = {} if manager(user) else {'$or': [
             {'lead_id': {'$in': [r['id'] for r in leads]}}, {'requested_by': user['id']}]}
         discounts = await db.sales_discounts.find(discount_query, {'_id': 0}).sort('created_at', -1).to_list(None)
+        for index, offer in enumerate(discounts):
+            discounts[index] = {k: v for k, v in (await ensure_discount_code(db, offer)).items() if k != '_id'}
         disputes = await db.sales_disputes.find({'$or': [{'lead_id': {'$in': [r['id'] for r in leads]}}, {'opened_by': user['id']}]}, {'_id': 0}).sort('created_at', -1).to_list(None)
         alerts = await db.sales_alerts.find({'user_id': user['id']}, {'_id': 0}).sort('created_at', -1).to_list(100)
         config = await settings(db)
@@ -752,7 +815,8 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
         if not lead.get('brand_id') and not (lead.get('email') or lead.get('phone')):
             raise HTTPException(400, 'Add a contact email or phone to the new brand lead first')
         doc = {'id': uuid.uuid4().hex, 'lead_id': lead_id, 'brand_id': lead.get('brand_id'), 'brand_name': lead['brand_name'], 'salesperson_id': lead['salesperson_id'],
-            'requested_by': user['id'], **data.dict(), 'status': 'pending', 'created_at': now()}
+            'requested_by': user['id'], 'target_email': lead.get('email', '').strip().lower(),
+            'target_phone': identity(lead).get('phone_key'), **data.dict(), 'status': 'pending', 'created_at': now()}
         await db.sales_discounts.insert_one(dict(doc))
         founders = await db.users.find({'role': 'admin', '$or': [{'admin_role': 'founder'}, {'admin_role': None}]}, {'id': 1}).to_list(None)
         for admin in founders:
@@ -764,17 +828,38 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
     async def decide_discount(discount_id: str, data: DecisionInput, user: dict = Depends(super_admin)):
         db = get_db()
         doc = await db.sales_discounts.find_one_and_update({'id': discount_id, 'status': 'pending'}, {'$set': {
-            'status': data.decision, 'decision_notes': data.notes, 'decided_by': user['id'], 'decided_at': now()}}, return_document=ReturnDocument.AFTER)
+            'status': data.decision, 'decision_notes': data.notes, 'decided_by': user['id'], 'decided_at': now(),
+            **({'discount_code': 'UGCD' + uuid.uuid4().hex[:16].upper()} if data.decision == 'approved' else {})}}, return_document=ReturnDocument.AFTER)
         if not doc:
             raise HTTPException(409, 'Discount request is missing or already decided')
         if data.decision == 'approved':
             lead = await db.sales_leads.find_one({'id': doc['lead_id']})
             brand_id = doc.get('brand_id') or (lead or {}).get('brand_id')
             if brand_id:
-                await apply_lead_discounts(db, doc['lead_id'], brand_id)
+                await link_lead_discounts(db, doc['lead_id'], brand_id)
         await audit(db, user, 'discount.' + data.decision, doc.get('brand_id') or doc['lead_id'], after={'percent': doc['percent'], 'request_id': discount_id}, reason=data.notes)
         await alert(doc['requested_by'], 'Discount ' + data.decision, f"Your {doc['percent']}% platform commission discount request was {data.decision}.", 'discount-decision:' + discount_id, link='/dashboard/admin/sales?tab=approvals')
-        return {'success': True}
+        return {'success': True, **({'discount_code': doc['discount_code']} if data.decision == 'approved' else {})}
+
+    @router.get('/brand-discount')
+    async def brand_discount(user: dict = Depends(current_user)):
+        if user.get('role') != 'business':
+            raise HTTPException(403, 'Brand access required')
+        brand = await get_db().users.find_one({'id': user['id'], 'role': 'business'}) or {}
+        return {'discount_percent': brand.get('sales_discount_percent', 0), 'discount_code': brand.get('sales_discount_code'),
+                'active': bool(brand.get('sales_discount_percent'))}
+
+    @router.post('/brand-discount')
+    async def activate_brand_discount(data: DiscountCodeInput, user: dict = Depends(current_user)):
+        if user.get('role') != 'business':
+            raise HTTPException(403, 'Brand access required')
+        db = get_db()
+        brand = await db.users.find_one({'id': user['id'], 'role': 'business'})
+        if not brand:
+            raise HTTPException(404, 'Brand not found')
+        result = await redeem_discount_code(db, brand, data.code)
+        await audit(db, user, 'discount.activated', brand['id'], after={'percent': result['discount_percent']})
+        return result
 
     @router.post('/commissions/{entry_id}/paid')
     async def mark_paid(entry_id: str, data: PaidInput, user: dict = Depends(leader)):

@@ -159,3 +159,33 @@ async def test_unsigned_cashfree_callbacks_cannot_change_recharge_or_earnings(fl
     assert (await flow.db.users.find_one({'id': registered['user_id']})).get('balance', 0) == 0
     assert await flow.db.sales_commissions.count_documents({}) == 0
 
+
+
+async def test_discount_code_signup_and_existing_brand_activation(flow):
+    alice, root = [await login(flow, who) for who in ('alice', 'root')]
+    item = (await request(flow, 'POST', '/sales/leads', alice, {'brand_name': 'Prospect', 'email': 'prospect@example.com', 'request_id': 'prospect-discount-1'}))['lead']
+    offer = await request(flow, 'POST', '/sales/leads/' + item['id'] + '/discounts', alice, {'percent': 21, 'reason': 'Pitch'})
+    approval = await request(flow, 'POST', '/sales/discounts/' + offer['id'] + '/decision', root, {'decision': 'approved'})
+    code = approval['discount_code']
+    assert code.startswith('UGCD')
+    await request(flow, 'POST', '/auth/signup', payload={'email': 'wrong@example.com', 'password': 'Secret123!', 'role': 'business', 'phone': '9876543210', 'referral_code': code}, status=400)
+    assert not await flow.db.users.find_one({'email': 'wrong@example.com'})
+    registered = await signup(flow, name='prospect', code=code.lower())
+    user = await flow.db.users.find_one({'id': registered['user_id']})
+    assert user['salesperson_id'] == 'alice'
+    assert user['sales_discount_percent'] == 21
+    assert sales.brand_fee_percent(user, 20) == 15.8
+    token = registered['token']
+    state = await request(flow, 'GET', '/sales/brand-discount', token)
+    assert state['discount_code'] == code
+    await request(flow, 'POST', '/sales/brand-discount', token, {'code': code})
+    assert await flow.db.sales_discounts.count_documents({'redeemed_by': user['id']}) == 1
+    plain = await signup(flow, name='existing')
+    existing = await flow.db.sales_leads.find_one({'brand_id': plain['user_id']})
+    request2 = await request(flow, 'POST', '/sales/leads/' + existing['id'] + '/discounts', alice, {'percent': 10, 'reason': 'Existing client'})
+    approved2 = await request(flow, 'POST', '/sales/discounts/' + request2['id'] + '/decision', root, {'decision': 'approved'})
+    assert not (await flow.db.users.find_one({'id': plain['user_id']})).get('sales_discount_percent')
+    await request(flow, 'POST', '/sales/brand-discount', token, {'code': approved2['discount_code']}, status=400)
+    result = await request(flow, 'POST', '/sales/brand-discount', plain['token'], {'code': approved2['discount_code']})
+    assert result['discount_percent'] == 10
+    assert (await flow.db.users.find_one({'id': plain['user_id']}))['salesperson_id'] == 'alice'
