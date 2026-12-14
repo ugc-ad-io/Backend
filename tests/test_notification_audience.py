@@ -35,7 +35,7 @@ async def test_creator_feed_and_count_hide_brand_notices_and_preserve_own_and_ad
     await database.in_app_notifications.update_one({'id': 'brand-title'}, {'$set': {'title': server.NOTIF_EVENTS['brief_approved_private']['title']}})
     result = await server.get_my_notifications({'id': 'creator', 'role': 'creator'})
     assert {n['id'] for n in result} == {'own', 'message', 'admin'}
-    assert await server.get_unread_count({'id': 'creator', 'role': 'creator'}) == {'count': 3}
+    assert await server.get_unread_count({'id': 'creator', 'role': 'creator'}) == {'count': 3, 'user_id': 'creator'}
 
 
 @pytest.mark.asyncio

@@ -84,6 +84,19 @@ client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
 app = FastAPI(title="UGCad Backend API")
+
+
+@app.middleware("http")
+async def private_account_responses(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith('/api/notifications/') or request.url.path == '/api/auth/me':
+        response.headers['Cache-Control'] = 'private, no-store, max-age=0'
+        response.headers['Pragma'] = 'no-cache'
+        vary = {v.strip() for v in response.headers.get('Vary', '').split(',') if v.strip()}
+        vary.add('Authorization')
+        response.headers['Vary'] = ', '.join(sorted(vary))
+    return response
+
 api_router = APIRouter(prefix="/api")
 security = HTTPBearer()
 
@@ -17071,9 +17084,9 @@ async def get_unread_count(current_user: dict = Depends(get_current_user)):
         count = 0
         async for notification in db.in_app_notifications.find({'user_id': current_user['id'], 'read': False}, {'_id': 0}):
             count += int(admin_can_receive(current_user, notification))
-        return {'count': count}
+        return {'count': count, 'user_id': current_user['id']}
     count = await db.in_app_notifications.count_documents(notification_query(current_user, True))
-    return {"count": count}
+    return {"count": count, "user_id": current_user['id']}
 
 @api_router.patch("/notifications/{notification_id}/read")
 async def mark_notification_read(notification_id: str, current_user: dict = Depends(get_current_user)):
