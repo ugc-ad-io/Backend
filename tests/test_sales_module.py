@@ -433,12 +433,41 @@ async def test_targets_priority_review_and_asset_access(desk):
     item = await db.sales_leads.find_one({'brand_id': 'brand'})
     assert (await client.post('/sales/leads/' + item['id'] + '/priority-review')).status_code == 200
     assert (await db.users.find_one({'id': 'brand'}))['sales_priority_review']
-    assert (await client.post('/sales/assets', json={'title': 'Deck', 'kind': 'pitch_deck', 'url': 'https://example.com/deck.pdf'})).status_code == 403
+    assert (await client.post('/sales/assets', json={'title': 'Deck', 'kind': 'pitch_deck', 'url': 'https://example.com/deck.pdf'})).status_code == 200
     become(actor, users, 'manager')
     assert (await client.put('/sales/targets', json={'salesperson_id': 'alice', 'month': '2026-12', 'amount': 50000})).status_code == 200
     assert (await client.put('/sales/targets', json={'salesperson_id': 'outsider', 'month': '2026-12', 'amount': 50000})).status_code == 200
     assert (await client.post('/sales/assets', json={'title': 'Deck', 'kind': 'pitch_deck', 'url': 'https://example.com/deck.pdf'})).status_code == 200
     assert (await client.post('/sales/assets', json={'title': 'Bad', 'kind': 'pitch_deck', 'url': 'javascript:alert(1)'})).status_code == 422
+
+
+async def test_executive_uploads_shared_asset_but_only_managers_can_archive(desk):
+    from unittest.mock import Mock
+    db, actor, _, users, _, _ = desk
+    storage = Mock(return_value='https://example.com/uploaded-deck.pdf')
+    async def current():
+        return actor
+    app = FastAPI()
+    app.include_router(sales.make_sales_router(lambda: db, current, AsyncMock(), AsyncMock(), persist_file=storage))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        upload = await client.post('/sales/assets/upload', files={'file': ('deck.pdf', b'%PDF-1.4 test asset', 'application/pdf')})
+        assert upload.status_code == 200
+        assert storage.call_args.args[0] == b'%PDF-1.4 test asset'
+        response = await client.post('/sales/assets', json={'title': 'Executive deck', 'kind': 'pitch_deck', 'url': upload.json()['url']})
+        assert response.status_code == 200
+        asset = response.json()
+        assert asset['created_by'] == 'alice'
+        assert (await client.delete('/sales/assets/' + asset['id'])).status_code == 403
+        assert (await client.post('/sales/assets/upload', files={'file': ('bad.exe', b'bad', 'application/octet-stream')})).status_code == 400
+        for who in ('bob', 'manager', 'root'):
+            become(actor, users, who)
+            assert asset['id'] in {row['id'] for row in (await client.get('/sales/workspace')).json()['assets']}
+        actor.update(admin_role='finance')
+        assert (await client.post('/sales/assets', json={'title': 'Bad', 'kind': 'pitch_deck', 'content': 'No access'})).status_code == 403
+        assert (await client.post('/sales/assets/upload', files={'file': ('deck.pdf', b'bad', 'application/pdf')})).status_code == 403
+        become(actor, users, 'manager')
+        assert (await client.delete('/sales/assets/' + asset['id'])).status_code == 200
+        assert not (await client.get('/sales/workspace')).json()['assets']
 
 
 async def test_commission_correction_is_append_only_and_retry_safe(desk):

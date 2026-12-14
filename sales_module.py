@@ -854,7 +854,7 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
         return result
 
     @router.post('/assets')
-    async def asset(data: AssetInput, user: dict = Depends(leader)):
+    async def asset(data: AssetInput, user: dict = Depends(actor)):
         db = get_db()
         if not data.url and not data.content.strip():
             raise HTTPException(400, 'Add a file link or template content')
@@ -864,7 +864,7 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
         return doc
 
     @router.post('/assets/upload')
-    async def upload_asset(file: UploadFile = File(...), user: dict = Depends(leader)):
+    async def upload_asset(file: UploadFile = File(...), user: dict = Depends(actor)):
         if persist_file is None:
             raise HTTPException(503, 'File storage unavailable')
         suffix = Path(file.filename or '').suffix.lower()
