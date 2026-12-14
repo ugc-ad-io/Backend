@@ -78,7 +78,7 @@ async def test_referral_names_ignore_account_names_and_refresh_from_business_pro
     assert response['leads'][0]['brand_name'] == 'Acme'
 
 
-async def test_sales_and_manager_scopes_are_enforced_on_reads_and_writes(desk):
+async def test_executives_are_private_and_managers_oversee_all_executives(desk):
     db, actor, client, users, _, _ = desk
     mine = (await lead(client)).json()['lead']
     become(actor, users, 'outsider')
@@ -86,13 +86,57 @@ async def test_sales_and_manager_scopes_are_enforced_on_reads_and_writes(desk):
     assert (await client.get('/sales/leads/' + mine['id'])).status_code == 404
     assert (await client.patch('/sales/leads/' + mine['id'], json={'notes': 'attack'})).status_code == 404
     become(actor, users, 'manager')
-    assert {l['id'] for l in (await client.get('/sales/workspace')).json()['leads']} == {mine['id']}
-    assert (await client.get('/sales/leads/' + foreign['id'])).status_code == 404
-    assert (await client.post('/sales/leads/' + mine['id'] + '/assign', json={'salesperson_id': 'outsider', 'reason': 'Cross-team'})).status_code == 403
+    assert {l['id'] for l in (await client.get('/sales/workspace')).json()['leads']} == {mine['id'], foreign['id']}
+    assert (await client.get('/sales/leads/' + foreign['id'])).status_code == 200
+    assert (await client.post('/sales/leads/' + mine['id'] + '/assign', json={'salesperson_id': 'outsider', 'reason': 'Cross-team'})).status_code == 200
     become(actor, users, 'alice')
     assert (await client.get('/sales/analytics')).status_code == 403
     assert (await client.get('/sales/audit')).status_code == 403
     assert (await client.put('/sales/targets', json={'salesperson_id': 'alice', 'month': '2026-12', 'amount': 100})).status_code == 403
+
+
+async def test_unassigned_executive_syncs_to_every_manager_without_assignment(desk):
+    db, actor, client, users, _, _ = desk
+    executive = {'id': 'unassigned', 'role': 'admin', 'admin_role': 'sales',
+                 'nickname': 'Unassigned Executive', 'sales_referral_code': 'NEWEXEC'}
+    users.append(executive)
+    await db.users.insert_one(dict(executive))
+    become(actor, users, 'unassigned')
+    await brand(db, code='NEWEXEC', brand_id='new-brand')
+    item = await db.sales_leads.find_one({'brand_id': 'new-brand'})
+    response = await client.post('/sales/leads/' + item['id'] + '/activities', json={
+        'kind': 'note', 'message': 'Followed up with new brand', 'request_id': 'new-exec-followup'})
+    assert response.status_code == 200
+    await sales.record_recharge(db, transaction('new-exec-recharge', owner='new-brand'))
+    for who in ('manager', 'other-manager'):
+        become(actor, users, who)
+        workspace = (await client.get('/sales/workspace')).json()
+        assert {row['id'] for row in workspace['leads']} == {item['id']}
+        assert workspace['leads'][0]['salesperson_name'] == 'Unassigned Executive'
+        assert workspace['ledger'][0]['salesperson_id'] == 'unassigned'
+        assert workspace['earnings']['approved'] == 500
+        assert 'unassigned' in {row['id'] for row in workspace['members']}
+        detail = (await client.get('/sales/leads/' + item['id'])).json()
+        assert detail['activities'][0]['message'] == 'Followed up with new brand'
+        assert (await client.put('/sales/targets', json={
+            'salesperson_id': 'unassigned', 'month': '2026-12', 'amount': 50000})).status_code == 200
+        assert (await client.get('/sales/workspace')).json()['targets'][0]['salesperson_id'] == 'unassigned'
+        analytics = (await client.get('/sales/analytics')).json()
+        assert analytics['leaderboard'][0]['salesperson_id'] == 'unassigned'
+        assert analytics['leaderboard'][0]['recharge_value'] == 10000
+        assert 'commission' not in analytics['leaderboard'][0]
+        assert 'sales_commission_cost' not in analytics
+        assert 'Acme' in (await client.get('/sales/export')).text
+        assert (await client.get('/sales/audit')).status_code == 200
+        assert (await client.put('/sales/settings', json={
+            'commission_percent': 10, 'dormant_days': 30})).status_code == 403
+        assert (await client.put('/sales/team/unassigned', json={
+            'salesperson_id': who, 'reason': 'Not permitted'})).status_code == 403
+    become(actor, users, 'alice')
+    assert not (await client.get('/sales/workspace')).json()['leads']
+    assert not (await client.get('/sales/workspace')).json()['ledger']
+    assert (await client.get('/sales/leads/' + item['id'])).status_code == 404
+    assert 'sales_manager_id' not in await db.users.find_one({'id': 'unassigned'})
 
 
 @pytest.mark.parametrize('role', ['finance', 'ops_regular', 'custom'])
@@ -234,10 +278,12 @@ async def test_csv_export_masks_private_fields_and_blocks_spreadsheet_formulas(d
 async def test_no_followup_alert_and_activity_reset_never_auto_reassigns(desk):
     db, actor, client, users, router, notify = desk
     item = (await lead(client)).json()['lead']
+    await db.users.update_one({'id': 'alice'}, {'$unset': {'sales_manager_id': ''}})
     old = (datetime.now(timezone.utc) - timedelta(days=61)).isoformat()
     await db.sales_leads.update_one({'id': item['id']}, {'$set': {'last_activity_at': old}})
     await sales.sweep_sales(db, router.sales_alert)
     assert await db.sales_alerts.count_documents({'user_id': 'manager', 'title': 'Sales inactivity: reassignment needed'}) == 1
+    assert await db.sales_alerts.count_documents({'user_id': 'other-manager', 'title': 'Sales inactivity: reassignment needed'}) == 1
     assert (await db.sales_leads.find_one({'id': item['id']}))['salesperson_id'] == 'alice'
     await sales.sweep_sales(db, router.sales_alert)
     assert await db.sales_alerts.count_documents({'user_id': 'manager', 'title': 'Sales inactivity: reassignment needed'}) == 1
@@ -274,7 +320,8 @@ async def test_manager_can_record_external_payment_once_without_mutating_ledger(
     assert await db.sales_commissions.find_one({}) == before
     assert (await client.get('/sales/workspace')).json()['earnings']['paid'] == 500
     become(actor, users, 'other-manager')
-    assert (await client.post('/sales/commissions/recharge:tx1/paid', json=payload)).status_code == 404
+    assert (await client.post('/sales/commissions/recharge:tx1/paid', json=payload)).json()['already_paid']
+    assert await db.sales_payments.count_documents({}) == 1
 
 
 async def test_discounts_need_super_admin_and_reduce_platform_fee_only(desk):
@@ -292,16 +339,14 @@ async def test_discounts_need_super_admin_and_reduce_platform_fee_only(desk):
     assert (await db.sales_commissions.find_one({}))['commission_amount'] == 500
 
 
-async def test_manager_resolves_team_dispute_and_cannot_resolve_another_team(desk):
+async def test_manager_resolves_disputes_across_sales_teams(desk):
     db, actor, client, users, _, _ = desk
     item = (await lead(client)).json()['lead']
     dispute = (await client.post('/sales/disputes', json={'lead_id': item['id'], 'reason': 'Ownership conflict'})).json()
     become(actor, users, 'other-manager')
-    assert (await client.post('/sales/disputes/' + dispute['id'] + '/resolve', json={'notes': 'Assign to me'})).status_code == 404
-    become(actor, users, 'manager')
     response = await client.post('/sales/disputes/' + dispute['id'] + '/resolve', json={'notes': 'Confirmed Bob is responsible', 'salesperson_id': 'bob'})
     assert response.status_code == 200
-    assert (await db.sales_disputes.find_one({'id': dispute['id']}))['decided_by'] == 'manager'
+    assert (await db.sales_disputes.find_one({'id': dispute['id']}))['decided_by'] == 'other-manager'
     assert (await db.sales_leads.find_one({'id': item['id']}))['salesperson_id'] == 'bob'
 
 
@@ -328,7 +373,7 @@ async def test_targets_priority_review_and_asset_access(desk):
     assert (await client.post('/sales/assets', json={'title': 'Deck', 'kind': 'pitch_deck', 'url': 'https://example.com/deck.pdf'})).status_code == 403
     become(actor, users, 'manager')
     assert (await client.put('/sales/targets', json={'salesperson_id': 'alice', 'month': '2026-12', 'amount': 50000})).status_code == 200
-    assert (await client.put('/sales/targets', json={'salesperson_id': 'outsider', 'month': '2026-12', 'amount': 50000})).status_code == 403
+    assert (await client.put('/sales/targets', json={'salesperson_id': 'outsider', 'month': '2026-12', 'amount': 50000})).status_code == 200
     assert (await client.post('/sales/assets', json={'title': 'Deck', 'kind': 'pitch_deck', 'url': 'https://example.com/deck.pdf'})).status_code == 200
     assert (await client.post('/sales/assets', json={'title': 'Bad', 'kind': 'pitch_deck', 'url': 'javascript:alert(1)'})).status_code == 422
 

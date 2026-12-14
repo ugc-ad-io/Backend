@@ -244,8 +244,10 @@ async def owner_ids(db, user):
     if founder(user):
         return None
     if user.get('admin_role') == 'sales_manager':
-        team = await db.users.find({'role': 'admin', 'admin_role': 'sales', 'sales_manager_id': user['id']}, {'id': 1}).to_list(None)
-        return [user['id'], *[u['id'] for u in team]]
+        # Managers oversee the whole Sales workspace, including executives who
+        # have not been assigned a manager. Assignment remains team metadata.
+        team = await db.users.find({'role': 'admin', 'admin_role': {'$in': list(SALES_ROLES)}}, {'id': 1}).to_list(None)
+        return list({user['id'], *[u['id'] for u in team]})
     return [user['id']]
 
 
@@ -876,7 +878,7 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
     async def dispute(data: DisputeInput, user: dict = Depends(actor)):
         db = get_db()
         # A salesperson may contest an inaccessible lead without learning its data.
-        # Managers can only read/resolve disputes for leads currently in their team.
+        # Managers can read/resolve disputes across the Sales team.
         if not await db.sales_leads.find_one({'id': data.lead_id}):
             raise HTTPException(404, 'Lead not found')
         doc = {'id': uuid.uuid4().hex, **data.dict(), 'opened_by': user['id'], 'status': 'open', 'created_at': now()}
@@ -942,16 +944,13 @@ async def sweep_sales(db, alert):
         await link_referral_brand(db, brand)
     rows = await db.sales_leads.find({}, {'_id': 0}).to_list(None)
     await enrich_leads(db, rows)
-    admins = await db.users.find({'role': 'admin', '$or': [{'admin_role': 'founder'}, {'admin_role': None}]}, {'id': 1}).to_list(None)
+    admins = await db.users.find({'role': 'admin', '$or': [{'admin_role': {'$in': ['founder', 'sales_manager']}}, {'admin_role': None}]}, {'id': 1}).to_list(None)
     for lead in rows:
         if lead['status'] == 'lost':
             continue
-        owner = await db.users.find_one({'id': lead['salesperson_id']}) or {}
         baseline = lead.get('last_activity_at') or lead['created_at']
         if lead['needs_reassignment']:
             recipients = {a['id'] for a in admins}
-            if owner.get('sales_manager_id'):
-                recipients.add(owner['sales_manager_id'])
             for uid in recipients:
                 await alert(uid, 'Sales inactivity: reassignment needed', f"{lead['brand_name']} has had no sales follow-up for {config['inactivity_days']} days. Choose whether to reassign.", f"inactive:{lead['id']}:{baseline}")
         elif lead['inactivity_due_at'] <= (datetime.now(timezone.utc) + timedelta(days=7)).isoformat():
