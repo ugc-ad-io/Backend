@@ -6,8 +6,8 @@ from notification_links import APP_HOSTS
 
 
 ROLE_PATHS = {
-    'business': r'/(?:dashboard/business(?:/|$)|business(?:/|$))',
-    'creator': r'/(?:dashboard/creator(?:/|$)|creator-dashboard(?:/|$)|my-deals(?:/|$)|browse-briefs(?:/|$)|withdrawal(?:/|$)|kyc(?:/|$))',
+    'business': r'/(?:dashboard/business(?:[/?#]|$)|business(?:[/?#]|$))',
+    'creator': r'/(?:dashboard/creator(?:[/?#]|$)|creator-dashboard(?:[/?#]|$)|my-deals(?:[/?#]|$)|browse-briefs(?:[/?#]|$)|withdrawal(?:[/?#]|$)|kyc(?:[/?#]|$))',
 }
 
 

@@ -19,6 +19,7 @@ async def database(monkeypatch):
 async def test_creator_feed_and_count_hide_brand_notices_and_preserve_own_and_admin(database):
     rows = [
         ('brand-route', 'Custom brand wording', '/dashboard/business/campaign/example', None),
+        ('brand-query', 'Custom brand wording', '/dashboard/business?campaign=example', None),
         ('brand-title', 'Your brief is approved and live', '/messages', None),
         ('brand-counter', 'Creator sent a counteroffer', '/messages', None),
         ('brand-explicit', 'Custom wording', '/messages', 'business'),
