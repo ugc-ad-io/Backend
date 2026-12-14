@@ -7550,7 +7550,7 @@ async def submit_campaign_route(campaign_id: str, current_user: dict = Depends(g
     # an admin approves it, so creators never see un-reviewed campaigns.
     now_iso_str = datetime.now(timezone.utc).isoformat()
     update_fields = {
-        "selection_funded": True,
+        "budget_checked": True,
         "status": CampaignStatus.PENDING_APPROVAL,
         "submitted_at": now_iso_str,
         "updated_at": now_iso_str
@@ -7800,7 +7800,7 @@ async def create_campaign(data: CampaignCreateExtended, current_user: dict = Dep
         if blocked:
             raise HTTPException(status_code=400, detail=f"'{blocked}' is a restricted category and cannot be advertised on this platform.")
         await check_campaign_budget(current_user, campaign_doc)
-        campaign_doc['selection_funded'] = True
+        campaign_doc['budget_checked'] = True
         now_iso = datetime.now(timezone.utc).isoformat()
         campaign_doc['submitted_at'] = now_iso
         # Awaits admin approval before going live — no approved_at stamp yet.
@@ -8123,6 +8123,28 @@ _CREATOR_SCOPED_STATUSES = {
 }
 
 
+def agreed_delivery_days(campaign: dict, bid: dict) -> int:
+    # New bids specify their own duration. Legacy briefs may only have a duration
+    # or a posting date plus a delivery date; preserve that period when hiring late.
+    for value in (bid.get("estimated_delivery_days"), campaign.get("estimated_delivery_days"), campaign.get("delivery_days")):
+        try:
+            days = int(value)
+            if str(value).isdigit() and 1 <= days <= 14:
+                return days
+        except (TypeError, ValueError, OverflowError):
+            pass
+    # An explicitly invalid legacy bid must not become a different agreement.
+    if bid.get("estimated_delivery_days"):
+        return 0
+    posted = parse_iso(campaign.get("created_at"))
+    due = parse_iso(campaign.get("final_delivery_by") or campaign.get("draft_delivery_by") or campaign.get("due_date") or campaign.get("deadline"))
+    if posted and due:
+        days = (due.date() - posted.date()).days
+        if 1 <= days <= 14:
+            return days
+    return 0
+
+
 async def with_creator_deadline(campaign: dict, creator_id: str) -> dict:
     hired = selected_creator_ids(campaign)
     if creator_id in hired:
@@ -8132,10 +8154,7 @@ async def with_creator_deadline(campaign: dict, creator_id: str) -> dict:
             date_escrow = await db.escrow.find_one(
                 {"campaign_id": campaign["id"], "creator_id": creator_id}, {"created_at": 1})
             started = parse_iso((date_escrow or {}).get("created_at") or campaign.get("work_started_at"))
-            try:
-                days = int(bid.get("estimated_delivery_days") or 0)
-            except (TypeError, ValueError, OverflowError):
-                days = 0
+            days = agreed_delivery_days(campaign, bid)
             if started and 1 <= days <= 14:
                 own_deadline = (started + timedelta(days=days)).isoformat()
         if own_deadline:
@@ -8618,18 +8637,19 @@ async def get_my_bids(current_user: dict = Depends(get_current_user)):
 async def hire_cost_quote(campaign, selected_bid, current_user):
     owner = await db.users.find_one({"id": _brand_ws_id(current_user)}, {"_id": 0}) or current_user
     amount = to_float(selected_bid.get("amount"))
-    fee = 0 if campaign.get("selection_funded") else brand_commission(amount, owner)
+    # Passing a publish-time balance check does not pay the hiring fee.
+    fee = brand_commission(amount, owner)
     total = round(amount + fee, 2)
     reservation = await db.escrow.find_one({"campaign_id": campaign["id"], "status": "reserved"}, {"_id": 0})
     slot = 0
-    if reservation:
+    if reservation and reservation.get("funded") is not False:
         slots = max(1, int(reservation.get("slots_total") or campaign.get("creators_wanted") or 1))
         slot = to_float(reservation.get("slot_amount")) or round(to_float(reservation.get("reserved_amount") or reservation.get("amount")) / slots, 2)
     debit = round(max(0, total - slot), 2)
     refund = round(max(0, slot - total), 2)
     return {
         "amount": amount, "platform_fee": fee,
-        "fee_percent": 0 if campaign.get("selection_funded") else sales.brand_fee_percent(owner, commission_percent()),
+        "fee_percent": sales.brand_fee_percent(owner, commission_percent()),
         "total_cost": total, "reserved_applied": min(slot, total),
         "wallet_deduction": debit, "wallet_refund": refund,
         "wallet_balance": to_float(owner.get("balance")),
@@ -8698,7 +8718,7 @@ async def select_creator(campaign_id: str, creator_id: str, current_user: dict =
     # is left. A brief with no reservation (posted before budget-at-post) charges now.
     reservation = await db.escrow.find_one({"campaign_id": campaign_id, "status": "reserved"}, {"_id": 0})
     funded = True
-    if reservation:
+    if reservation and reservation.get("funded") is not False:
         slots_total = int(reservation.get("slots_total") or wanted or 1)
         slot_amount = to_float(reservation.get("slot_amount"))
         if slot_amount <= 0:  # legacy reservation without per-slot bookkeeping
@@ -8740,6 +8760,10 @@ async def select_creator(campaign_id: str, creator_id: str, current_user: dict =
         if not funded:
             raise HTTPException(status_code=400, detail="Insufficient wallet balance to fund this creator. Add funds and try again.")
         slot_amount = brand_total
+        # Unfunded legacy records represent no wallet debit and cannot pay for a
+        # hire. Remove them only after the full real debit has succeeded.
+        if reservation:
+            await db.escrow.delete_one({"id": reservation["id"]})
     # One held escrow PER creator (a fresh id — never the pool's), so each hire has its
     # own escrow that get_deal_context / payout can resolve by creator_id.
     escrow_doc = {
@@ -8751,6 +8775,9 @@ async def select_creator(campaign_id: str, creator_id: str, current_user: dict =
         "brand_commission_amount": brand_fee,
         "brand_commission_percent": quote['fee_percent'],
         "brand_charged": brand_total,
+        "wallet_deduction": quote['wallet_deduction'],
+        "reserved_applied": quote['reserved_applied'],
+        "wallet_refund": quote['wallet_refund'],
         "reserved_amount": slot_amount,
         "funded": funded,
         "status": "held",
@@ -8770,7 +8797,7 @@ async def select_creator(campaign_id: str, creator_id: str, current_user: dict =
         "escrow_id": escrow_id,
         "status": CampaignStatus.IN_PROGRESS if fully_staffed else CampaignStatus.ACTIVE,
     }
-    agreed_days = int(selected_bid.get("estimated_delivery_days") or 0)
+    agreed_days = agreed_delivery_days(campaign, selected_bid)
     if 1 <= agreed_days <= 14:
         set_fields[f"creator_delivery_deadlines.{creator_id}"] = (
             parse_iso(escrow_doc["created_at"]) + timedelta(days=agreed_days)).isoformat()
@@ -8788,7 +8815,7 @@ async def select_creator(campaign_id: str, creator_id: str, current_user: dict =
     system_message_to_creator = f"""🎉 Congratulations! You've been selected for the campaign "{campaign['title']}"!
 
 💰 Payment: ₹{int(selected_bid['amount']):,} has been held in escrow and will be released upon work approval.
-📅 Delivery: {selected_bid['estimated_delivery_days']} days
+📅 Delivery: {str(agreed_days) + ' days' if agreed_days else 'See agreed timeline'}
 📋 Campaign Brief: {campaign.get('brief_text', 'See campaign details')}
 
 Let's discuss the next steps and get started! Feel free to ask any questions."""
@@ -8796,7 +8823,7 @@ Let's discuss the next steps and get started! Feel free to ask any questions."""
     system_message_to_business = f"""✅ You've successfully selected {creator_display} for "{campaign['title']}"!
 
 💰 Payment: ₹{int(selected_bid['amount']):,} has been held in escrow
-📅 Expected Delivery: {selected_bid['estimated_delivery_days']} days
+📅 Expected Delivery: {str(agreed_days) + ' days' if agreed_days else 'See agreed timeline'}
 
 You can now communicate directly with {creator_display} to coordinate the work. Good luck with your campaign!"""
     

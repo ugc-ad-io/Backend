@@ -70,6 +70,34 @@ async def test_agreed_extension_overrides_initial_bid_and_other_creators_date(da
 
 
 @pytest.mark.asyncio
+async def test_late_hire_of_legacy_five_day_brief_gets_five_days_from_acceptance(database):
+    hired_at = datetime.now(timezone.utc)
+    await database.escrow.insert_one({'campaign_id': 'brief', 'creator_id': 'creator', 'created_at': hired_at.isoformat()})
+    result = await server.scope_campaign_to_creator({
+        'id': 'brief', 'selected_creator': 'creator', 'status': 'in_progress',
+        'created_at': '2026-11-01T10:00:00+00:00', 'final_delivery_by': '2026-11-06',
+        'bids': [{'creator_id': 'creator'}],
+    }, 'creator')
+    assert server.parse_iso(result['creator_deadline']) == hired_at + timedelta(days=5)
+
+
+@pytest.mark.asyncio
+async def test_each_creator_starts_their_own_delivery_period_at_their_hire(database):
+    now = datetime.now(timezone.utc)
+    await database.escrow.insert_many([
+        {'campaign_id': 'brief', 'creator_id': creator, 'created_at': started.isoformat()}
+        for creator, started in [('first', now - timedelta(days=5)), ('second', now)]
+    ])
+    campaign = {'id': 'brief', 'selected_creators': ['first', 'second'],
+                'work_started_at': (now - timedelta(days=5)).isoformat(),
+                'bids': [{'creator_id': creator, 'estimated_delivery_days': 5} for creator in ['first', 'second']]}
+    first = await server.with_creator_deadline(campaign, 'first')
+    second = await server.with_creator_deadline(campaign, 'second')
+    assert server.parse_iso(first['creator_deadline']) == now
+    assert server.parse_iso(second['creator_deadline']) == now + timedelta(days=5)
+
+
+@pytest.mark.asyncio
 async def test_legacy_unbounded_delivery_does_not_crash_dashboard(database):
     result = await server.with_creator_deadline({
         'id': 'brief', 'selected_creator': 'creator', 'work_started_at': server.now_iso(),
