@@ -34,6 +34,41 @@ async def desk():
         yield db, actor, client, users, router, notify
 
 
+async def test_shared_demo_login_permissions_and_no_secret_audit(desk):
+    db, actor, client, users, _, _ = desk
+    assert (await client.get('/sales/demo-login')).json() == {}
+    credentials = {'email': 'demo@example.com', 'password': 'shared-demo-password'}
+    assert (await client.put('/sales/demo-login', json=credentials)).status_code == 403
+    become(actor, users, 'manager')
+    assert (await client.put('/sales/demo-login', json=credentials)).status_code == 403
+    become(actor, users, 'root')
+    assert (await client.put('/sales/demo-login', json=credentials)).status_code == 200
+    for who in ['alice', 'outsider', 'manager', 'root']:
+        become(actor, users, who)
+        response = await client.get('/sales/demo-login')
+        assert response.json() == credentials
+        assert response.headers['cache-control'] == 'no-store'
+    audits = await db.sales_audit.find({}).to_list(None)
+    assert credentials['password'] not in str(audits)
+    # Resetting the old simulated sandbox must preserve the team's login.
+    await client.post('/sales/demo/reset')
+    assert (await client.get('/sales/demo-login')).json() == credentials
+    actor.clear()
+    actor.update({'id': 'brand', 'role': 'business'})
+    assert (await client.get('/sales/demo-login')).status_code == 403
+    assert (await client.put('/sales/demo-login', json=credentials)).status_code == 403
+
+
+async def test_shared_demo_login_validates_and_replaces_credentials(desk):
+    _, actor, client, users, _, _ = desk
+    become(actor, users, 'root')
+    for fields in [{'email': 'invalid', 'password': 'secret'}, {'email': 'demo@example.com', 'password': ''}]:
+        assert (await client.put('/sales/demo-login', json=fields)).status_code == 422
+    for password in ['old-password', 'new-password']:
+        assert (await client.put('/sales/demo-login', json={'email': ' Demo@Example.com ', 'password': password})).status_code == 200
+    assert (await client.get('/sales/demo-login')).json() == {'email': 'demo@example.com', 'password': 'new-password'}
+
+
 def become(actor, users, who):
     actor.clear()
     actor.update(next(u for u in users if u['id'] == who))

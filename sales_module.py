@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, validator
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
@@ -203,6 +203,18 @@ class AssetInput(BaseModel):
     def public_link(cls, value):
         if value and not value.startswith(('https://', '/uploads/')):
             raise ValueError('Use an HTTPS asset link or an uploaded file')
+        return value
+
+
+class DemoLoginInput(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=256)
+
+    @validator('email')
+    def valid_email(cls, value):
+        value = value.strip().lower()
+        if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', value):
+            raise ValueError('Enter a valid brand email')
         return value
 
 
@@ -909,6 +921,20 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
             leads = await db.sales_leads.find(await scoped(db, user), {'id': 1}).to_list(None)
             query = {'$or': [{'actor_id': {'$in': await owner_ids(db, user)}}, {'target_id': {'$in': [r['id'] for r in leads]}}]}
         return await db.sales_audit.find(query, {'_id': 0}).sort('created_at', -1).to_list(500)
+
+    @router.get('/demo-login')
+    async def demo_login(user: dict = Depends(actor)):
+        credentials = await get_db().sales_demo.find_one(
+            {'_id': 'shared-login'}, {'_id': 0, 'email': 1, 'password': 1})
+        return JSONResponse(credentials or {}, headers={'Cache-Control': 'no-store'})
+
+    @router.put('/demo-login')
+    async def save_demo_login(data: DemoLoginInput, user: dict = Depends(super_admin)):
+        await get_db().sales_demo.update_one({'_id': 'shared-login'}, {'$set': {
+            **data.dict(), 'updated_by': user['id'], 'updated_at': now()}}, upsert=True)
+        # Credentials must never appear in audit snapshots or notifications.
+        await audit(get_db(), user, 'demo_login.changed', 'shared-login')
+        return JSONResponse({'success': True}, headers={'Cache-Control': 'no-store'})
 
     DEMO = {'brand_name': 'Demo Studio', 'wallet_balance': 10000, 'campaigns': [
         {'id': 'demo-campaign', 'title': 'Summer skincare launch', 'status': 'active', 'bids': 4}],
