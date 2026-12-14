@@ -374,6 +374,34 @@ async def test_discounts_need_super_admin_and_reduce_platform_fee_only(desk):
     assert (await db.sales_commissions.find_one({}))['commission_amount'] == 500
 
 
+@pytest.mark.parametrize('requester', ['alice', 'manager'])
+async def test_discount_requests_reach_super_admin_and_survive_lead_removal(desk, requester):
+    db, actor, client, users, _, notify = desk
+    await brand(db)
+    item = await db.sales_leads.find_one({'brand_id': 'brand'})
+    become(actor, users, requester)
+    response = await client.post('/sales/leads/' + item['id'] + '/discounts', json={'percent': 10, 'reason': 'Client offer'})
+    assert response.status_code == 200
+    discount = response.json()
+    assert discount['brand_name'] == 'Acme'
+    assert notify.call_args.kwargs['link'] == '/dashboard/admin/sales?tab=approvals'
+    assert not (await db.users.find_one({'id': 'brand'})).get('sales_discount_percent')
+    become(actor, users, 'bob')
+    assert not (await client.get('/sales/workspace')).json()['discounts']
+    assert (await client.post('/sales/discounts/' + discount['id'] + '/decision', json={'decision': 'approved'})).status_code == 403
+    await db.sales_leads.delete_one({'id': item['id']})
+    for who in (requester, 'manager', 'root'):
+        become(actor, users, who)
+        assert discount['id'] in {row['id'] for row in (await client.get('/sales/workspace')).json()['discounts']}
+    become(actor, users, 'manager')
+    assert (await client.post('/sales/discounts/' + discount['id'] + '/decision', json={'decision': 'approved'})).status_code == 403
+    become(actor, users, 'root')
+    assert (await client.post('/sales/discounts/' + discount['id'] + '/decision', json={'decision': 'approved'})).status_code == 200
+    assert (await db.users.find_one({'id': 'brand'}))['sales_discount_percent'] == 10
+    assert await db.sales_alerts.count_documents({'user_id': requester, 'title': 'Discount approved'}) == 1
+    assert notify.call_args.kwargs['link'] == '/dashboard/admin/sales?tab=approvals'
+
+
 async def test_manager_resolves_disputes_across_sales_teams(desk):
     db, actor, client, users, _, _ = desk
     item = (await lead(client)).json()['lead']

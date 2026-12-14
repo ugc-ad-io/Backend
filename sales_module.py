@@ -487,14 +487,14 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
             raise HTTPException(403, 'Only Super Admin can perform this action')
         return user
 
-    async def alert(user_id, title, message, key):
+    async def alert(user_id, title, message, key, link='/dashboard/admin/sales'):
         db = get_db()
         stamp = now()
         result = await db.sales_alerts.update_one({'_id': key + ':' + user_id}, {'$setOnInsert': {
             'id': key + ':' + user_id, 'user_id': user_id, 'title': title, 'message': message, 'created_at': stamp}}, upsert=True)
         if result.upserted_id:
             try:
-                await notify_user(user_id, title, message, link='/dashboard/admin/sales', notification_id='sales:' + key + ':' + user_id)
+                await notify_user(user_id, title, message, link=link, notification_id='sales:' + key + ':' + user_id)
             except Exception:
                 log.exception('Could not deliver sales notification')
 
@@ -525,7 +525,10 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
             referral_code = fresh.get('sales_referral_code')
         targets = await db.sales_targets.find(await scoped(db, user), {'_id': 0}).to_list(None)
         assets = await db.sales_assets.find({'archived': {'$ne': True}}, {'_id': 0}).sort('created_at', -1).to_list(None)
-        discounts = await db.sales_discounts.find({'lead_id': {'$in': [r['id'] for r in leads]}}, {'_id': 0}).sort('created_at', -1).to_list(None)
+        # Approval history must remain visible after reassignment or lead removal.
+        discount_query = {} if manager(user) else {'$or': [
+            {'lead_id': {'$in': [r['id'] for r in leads]}}, {'requested_by': user['id']}]}
+        discounts = await db.sales_discounts.find(discount_query, {'_id': 0}).sort('created_at', -1).to_list(None)
         disputes = await db.sales_disputes.find({'$or': [{'lead_id': {'$in': [r['id'] for r in leads]}}, {'opened_by': user['id']}]}, {'_id': 0}).sort('created_at', -1).to_list(None)
         alerts = await db.sales_alerts.find({'user_id': user['id']}, {'_id': 0}).sort('created_at', -1).to_list(100)
         config = await settings(db)
@@ -731,12 +734,12 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
         lead = await owned_lead(db, user, lead_id)
         if not lead.get('brand_id'):
             raise HTTPException(400, 'The brand must sign up first')
-        doc = {'id': uuid.uuid4().hex, 'lead_id': lead_id, 'brand_id': lead['brand_id'], 'salesperson_id': lead['salesperson_id'],
+        doc = {'id': uuid.uuid4().hex, 'lead_id': lead_id, 'brand_id': lead['brand_id'], 'brand_name': lead['brand_name'], 'salesperson_id': lead['salesperson_id'],
             'requested_by': user['id'], **data.dict(), 'status': 'pending', 'created_at': now()}
         await db.sales_discounts.insert_one(dict(doc))
         founders = await db.users.find({'role': 'admin', '$or': [{'admin_role': 'founder'}, {'admin_role': None}]}, {'id': 1}).to_list(None)
         for admin in founders:
-            await alert(admin['id'], 'Sales discount approval', f"{name(user)} requested {data.percent}% off UGCAD's fee for {lead['brand_name']}.", 'discount:' + doc['id'])
+            await alert(admin['id'], 'Sales discount approval', f"{name(user)} requested {data.percent}% off UGCAD's fee for {lead['brand_name']}.", 'discount:' + doc['id'], link='/dashboard/admin/sales?tab=approvals')
         await audit(db, user, 'discount.requested', lead_id, after={'request_id': doc['id'], 'percent': data.percent})
         return doc
 
@@ -750,7 +753,7 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
         if data.decision == 'approved':
             await db.users.update_one({'id': doc['brand_id']}, {'$set': {'sales_discount_percent': doc['percent'], 'sales_discount_approved_by': user['id']}})
         await audit(db, user, 'discount.' + data.decision, doc['brand_id'], after={'percent': doc['percent'], 'request_id': discount_id}, reason=data.notes)
-        await alert(doc['requested_by'], 'Discount ' + data.decision, f"Your {doc['percent']}% platform commission discount request was {data.decision}.", 'discount-decision:' + discount_id)
+        await alert(doc['requested_by'], 'Discount ' + data.decision, f"Your {doc['percent']}% platform commission discount request was {data.decision}.", 'discount-decision:' + discount_id, link='/dashboard/admin/sales?tab=approvals')
         return {'success': True}
 
     @router.post('/commissions/{entry_id}/paid')
