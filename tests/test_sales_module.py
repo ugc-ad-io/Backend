@@ -470,6 +470,42 @@ async def test_executive_uploads_shared_asset_but_only_managers_can_archive(desk
         assert not (await client.get('/sales/workspace')).json()['assets']
 
 
+async def test_analytics_person_filter_applies_to_every_metric_without_widening_access(desk):
+    db, actor, client, users, _, _ = desk
+    await brand(db)
+    await brand(db, code='BOB', brand_id='bob-brand')
+    await lead(client, brand_name='Alice prospect', request_id='alice-prospect')
+    for tx in (transaction('alice-payment'), transaction('bob-payment', owner='bob-brand', amount=20000)):
+        await db.payment_transactions.insert_one(dict(tx))
+        await sales.record_recharge(db, tx)
+    become(actor, users, 'root')
+    all_people = (await client.get('/sales/analytics')).json()
+    assert len(all_people['leaderboard']) == 2
+    assert all_people['sales_commission_cost'] == 1500
+    for period in ('weekly', 'monthly', 'quarterly'):
+        result = (await client.get('/sales/analytics', params={'salesperson_id': 'alice', 'period': period})).json()
+        assert [row['salesperson_id'] for row in result['leaderboard']] == ['alice']
+        assert result['leaderboard'][0]['recharge_value'] == 10000
+        assert result['funnel']['submitted'] == 2
+        assert result['funnel']['first_recharge'] == 1
+        assert result['sources']['referral'] == {'leads': 1, 'converted': 1}
+        assert result['sources']['cold_outreach'] == {'leads': 1, 'converted': 0}
+        assert result['sales_commission_cost'] == 500
+        assert result['commission_cost_per_recharging_brand'] == 500
+    become(actor, users, 'manager')
+    result = (await client.get('/sales/analytics', params={'salesperson_id': 'bob'})).json()
+    assert [row['salesperson_id'] for row in result['leaderboard']] == ['bob']
+    assert result['leaderboard'][0]['recharge_value'] == 20000
+    assert result['funnel']['submitted'] == 1
+    assert 'sales_commission_cost' not in result
+    assert 'commission' not in result['leaderboard'][0]
+    empty = (await client.get('/sales/analytics', params={'salesperson_id': 'missing-person'})).json()
+    assert not empty['leaderboard']
+    assert not any(empty['funnel'].values())
+    become(actor, users, 'alice')
+    assert (await client.get('/sales/analytics', params={'salesperson_id': 'bob'})).status_code == 403
+
+
 async def test_commission_correction_is_append_only_and_retry_safe(desk):
     db, actor, client, users, _, _ = desk
     await brand(db)

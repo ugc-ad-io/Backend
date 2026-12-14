@@ -809,7 +809,7 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
         return {'success': True}
 
     @router.get('/analytics')
-    async def analytics(period: Literal['weekly', 'monthly', 'quarterly'] = 'monthly', user: dict = Depends(leader)):
+    async def analytics(period: Literal['weekly', 'monthly', 'quarterly'] = 'monthly', salesperson_id: Optional[str] = None, user: dict = Depends(leader)):
         db = get_db()
         stamp = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=5, minutes=30)))
         start = stamp.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -819,8 +819,11 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
             start = start.replace(month=((stamp.month - 1) // 3) * 3 + 1, day=1)
         else:
             start = start.replace(day=1)
-        entries = await db.sales_commissions.find({**await scoped(db, user), 'created_at': {'$gte': start.astimezone(timezone.utc).isoformat()}}, {'_id': 0}).to_list(None)
-        leads = await db.sales_leads.find(await scoped(db, user), {'_id': 0}).to_list(None)
+        scope = await scoped(db, user)
+        if salesperson_id:
+            scope = {'$and': [scope, {'salesperson_id': salesperson_id}]}
+        entries = await db.sales_commissions.find({**scope, 'created_at': {'$gte': start.astimezone(timezone.utc).isoformat()}}, {'_id': 0}).to_list(None)
+        leads = await db.sales_leads.find(scope, {'_id': 0}).to_list(None)
         await enrich_leads(db, leads)
         ranking = {}
         for row in entries:
@@ -850,7 +853,7 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
             result['sales_commission_cost'] = money(sum(e['commission_amount'] for e in entries))
             result['commission_cost_per_recharging_brand'] = money(result['sales_commission_cost'] / acquired) if acquired else 0
             # This is commission-based acquisition cost; no marketing-cost data is invented.
-        await audit(db, user, 'analytics.viewed', after={'period': period})
+        await audit(db, user, 'analytics.viewed', after={'period': period, 'salesperson_id': salesperson_id})
         return result
 
     @router.post('/assets')
