@@ -242,12 +242,15 @@ async def test_matching_existing_lead_is_linked_once_and_cannot_be_read_after_re
     assert (await lead(client)).status_code == 409
 
 
-async def test_rate_changes_apply_to_future_recharges_not_old_entries_or_retries(desk):
+async def test_rate_changes_apply_to_future_recharges_not_old_entries_or_retries(desk, monkeypatch):
     db, actor, client, users, _, _ = desk
     await brand(db)
     old = transaction('old')
     await sales.record_recharge(db, old)
     become(actor, users, 'root')
+    # Explicit event times avoid equal Windows clock ticks changing the test meaning.
+    rate_time = (datetime.fromisoformat(old['completed_at']) + timedelta(seconds=1)).isoformat()
+    monkeypatch.setattr(sales, 'now', lambda: rate_time)
     result = await client.put('/sales/settings', json={'commission_percent': 8, 'dormant_days': 30})
     assert result.status_code == 200
     await sales.record_recharge(db, old)
@@ -574,3 +577,53 @@ async def test_password_signup_and_returning_google_login_keep_referral_ownershi
     plain = await server.signup(server.SignupRequest(email='plain@acme.io', password='secret12', role=server.UserRole.BUSINESS,
         phone='9876543211', brand_name='Plain'))
     assert not (await db.users.find_one({'id': plain['user_id']})).get('salesperson_id')
+
+
+@pytest.mark.parametrize('requester', ['alice', 'manager'])
+@pytest.mark.parametrize('decision', ['approved', 'rejected'])
+@pytest.mark.parametrize('signup_first', [False, True])
+async def test_prospect_discount_before_signup(desk, requester, decision, signup_first):
+    db, actor, client, users, _, _ = desk
+    become(actor, users, requester)
+    item = (await lead(client)).json()['lead']
+    response = await client.post('/sales/leads/' + item['id'] + '/discounts', json={'percent': 10, 'reason': 'Prospect pitch'})
+    assert response.status_code == 200
+    offer = response.json()
+    assert offer['brand_id'] is None
+    assert (await client.post('/sales/leads/' + item['id'] + '/priority-review')).status_code == 400
+    assert (await client.post('/sales/discounts/' + offer['id'] + '/decision', json={'decision': 'approved'})).status_code == 403
+    if requester == 'manager':
+        await db.users.update_one({'id': 'manager'}, {'$set': {'sales_referral_code': 'MANAGER'}})
+    code = 'ALICE' if requester == 'alice' else 'MANAGER'
+    if signup_first:
+        await brand(db, code=code)
+    become(actor, users, 'root')
+    assert (await client.post('/sales/discounts/' + offer['id'] + '/decision', json={'decision': decision})).status_code == 200
+    if not signup_first:
+        await brand(db, code=code)
+    saved = await db.users.find_one({'id': 'brand'})
+    assert saved.get('sales_discount_percent', 0) == (10 if decision == 'approved' else 0)
+    assert (await db.sales_discounts.find_one({'id': offer['id']}))['brand_id'] == 'brand'
+    # Repeated linking does not create another offer or alter commissions.
+    await sales.link_referral_brand(db, saved)
+    assert await db.sales_discounts.count_documents({}) == 1
+    await sales.record_recharge(db, transaction())
+    assert (await db.sales_commissions.find_one({}))['commission_amount'] == 500
+
+
+async def test_prospect_offer_signup_before_approval_and_unrelated_referral(desk):
+    db, actor, client, users, _, _ = desk
+    item = (await lead(client)).json()['lead']
+    offer = (await client.post('/sales/leads/' + item['id'] + '/discounts', json={'percent': 15, 'reason': 'Pitch'})).json()
+    await brand(db, code='BOB', brand_id='unrelated')
+    become(actor, users, 'root')
+    assert (await client.post('/sales/discounts/' + offer['id'] + '/decision', json={'decision': 'approved'})).status_code == 200
+    assert not (await db.users.find_one({'id': 'unrelated'})).get('sales_discount_percent')
+    await brand(db)
+    assert (await db.users.find_one({'id': 'brand'}))['sales_discount_percent'] == 15
+    become(actor, users, 'alice')
+    next_offer = (await client.post('/sales/leads/' + item['id'] + '/discounts', json={'percent': 20, 'reason': 'New offer'})).json()
+    become(actor, users, 'root')
+    assert (await client.post('/sales/discounts/' + next_offer['id'] + '/decision', json={'decision': 'approved'})).status_code == 200
+    await sales.link_referral_brand(db, await db.users.find_one({'id': 'brand'}))
+    assert (await db.users.find_one({'id': 'brand'}))['sales_discount_percent'] == 20

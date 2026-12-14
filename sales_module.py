@@ -300,10 +300,23 @@ async def referral_fields(db, code, role):
             'sales_assignments': [{'salesperson_id': owner['id'], 'from_at': stamp, 'reason': 'Referral signup'}]}
 
 
+async def apply_lead_discounts(db, lead_id, brand_id):
+    # Bind prospect offers only after referral/contact matching has linked the lead.
+    await db.sales_discounts.update_many({'lead_id': lead_id, 'brand_id': None},
+        {'$set': {'brand_id': brand_id}})
+    approved = await db.sales_discounts.find_one({'brand_id': brand_id, 'status': 'approved'},
+        sort=[('decided_at', -1)])
+    if approved:
+        await db.users.update_one({'id': brand_id, 'role': 'business'}, {'$set': {
+            'sales_discount_percent': approved['percent'], 'sales_discount_approved_by': approved['decided_by']}})
+
+
 async def link_referral_brand(db, brand):
     if not brand.get('salesperson_id') or brand.get('role') != 'business':
         return
-    if await db.sales_leads.find_one({'brand_id': brand['id']}):
+    linked = await db.sales_leads.find_one({'brand_id': brand['id']})
+    if linked:
+        await apply_lead_discounts(db, linked['id'], brand['id'])
         return
     ident = identity({**(brand.get('profile') or {}), **brand})
     clauses = [{k: v} for k, v in ident.items() if v]
@@ -321,6 +334,10 @@ async def link_referral_brand(db, brand):
             'salesperson_id': brand['salesperson_id'], 'source': 'referral', 'status': 'signed_up',
             'signed_up_at': brand['created_at'], 'created_at': stamp, 'updated_at': stamp, 'last_activity_at': stamp,
         }}, upsert=True)
+
+    linked = await db.sales_leads.find_one({'brand_id': brand['id']})
+    if linked:
+        await apply_lead_discounts(db, linked['id'], brand['id'])
 
 
 async def record_recharge(db, transaction):
@@ -732,9 +749,9 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
     async def request_discount(lead_id: str, data: DiscountInput, user: dict = Depends(actor)):
         db = get_db()
         lead = await owned_lead(db, user, lead_id)
-        if not lead.get('brand_id'):
-            raise HTTPException(400, 'The brand must sign up first')
-        doc = {'id': uuid.uuid4().hex, 'lead_id': lead_id, 'brand_id': lead['brand_id'], 'brand_name': lead['brand_name'], 'salesperson_id': lead['salesperson_id'],
+        if not lead.get('brand_id') and not (lead.get('email') or lead.get('phone')):
+            raise HTTPException(400, 'Add a contact email or phone to the new brand lead first')
+        doc = {'id': uuid.uuid4().hex, 'lead_id': lead_id, 'brand_id': lead.get('brand_id'), 'brand_name': lead['brand_name'], 'salesperson_id': lead['salesperson_id'],
             'requested_by': user['id'], **data.dict(), 'status': 'pending', 'created_at': now()}
         await db.sales_discounts.insert_one(dict(doc))
         founders = await db.users.find({'role': 'admin', '$or': [{'admin_role': 'founder'}, {'admin_role': None}]}, {'id': 1}).to_list(None)
@@ -751,8 +768,11 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
         if not doc:
             raise HTTPException(409, 'Discount request is missing or already decided')
         if data.decision == 'approved':
-            await db.users.update_one({'id': doc['brand_id']}, {'$set': {'sales_discount_percent': doc['percent'], 'sales_discount_approved_by': user['id']}})
-        await audit(db, user, 'discount.' + data.decision, doc['brand_id'], after={'percent': doc['percent'], 'request_id': discount_id}, reason=data.notes)
+            lead = await db.sales_leads.find_one({'id': doc['lead_id']})
+            brand_id = doc.get('brand_id') or (lead or {}).get('brand_id')
+            if brand_id:
+                await apply_lead_discounts(db, doc['lead_id'], brand_id)
+        await audit(db, user, 'discount.' + data.decision, doc.get('brand_id') or doc['lead_id'], after={'percent': doc['percent'], 'request_id': discount_id}, reason=data.notes)
         await alert(doc['requested_by'], 'Discount ' + data.decision, f"Your {doc['percent']}% platform commission discount request was {data.decision}.", 'discount-decision:' + discount_id, link='/dashboard/admin/sales?tab=approvals')
         return {'success': True}
 
