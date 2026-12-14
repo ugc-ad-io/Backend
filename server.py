@@ -13245,15 +13245,23 @@ def creator_delivery_address(user: dict) -> Optional[dict]:
 
 
 # ─── DELHIVERY COURIER ───────────────────────────────────────────────────────
-# Real label + tracking. Active when DELHIVERY_API_TOKEN is set (production
+# Real label + tracking. Active when SHIPPING_TEST_MODE is off and DELHIVERY_API_TOKEN is set (production
 # token → track.delhivery.com); without it the Phase-1 mock below still works
 # for local dev. Sync `requests` calls, same as the rest of this file.
 DELHIVERY_BASE = os.environ.get("DELHIVERY_BASE_URL", "https://track.delhivery.com")
 
+def shipping_test_mode() -> bool:
+    return os.environ.get("SHIPPING_TEST_MODE", "false").strip().lower() in {"true", "1", "yes", "on"}
+
+
 def delhivery_token() -> str:
+    if shipping_test_mode():
+        return ""
     return (os.environ.get("DELHIVERY_API_TOKEN") or "").strip()
 
 def _dlv_headers() -> dict:
+    if shipping_test_mode():
+        raise HTTPException(status_code=503, detail="Real courier requests are disabled in shipment test mode")
     return {"Authorization": f"Token {delhivery_token()}",
             "Content-Type": "application/json", "Accept": "application/json"}
 
@@ -13371,8 +13379,7 @@ async def create_shipping_label(deal_id: str, data: ShipLabelRequest, current_us
     pre-paid shipping label. The creator's delivery address is pulled from their
     profile here and passed to the courier - it is NEVER exposed to the brand.
 
-    PHASE 1: label + tracking are MOCKED. Replace the marked block below with a
-    real Shiprocket 'create order + generate label' call when the API is wired in."""
+    SHIPPING_TEST_MODE simulates tracking without contacting or charging a courier."""
     campaign, creator_id = await get_brand_deal_context(deal_id, current_user)
     if not creator_id or creator_id not in selected_creator_ids(campaign):
         raise HTTPException(status_code=400, detail="Select a creator before requesting a shipping label")
@@ -13408,11 +13415,11 @@ async def create_shipping_label(deal_id: str, data: ShipLabelRequest, current_us
         label_url = delhivery_label_url(tracking_number)
         courier_name = "Delhivery"
     else:
-        # Phase-1 mock — local dev without a courier token.
+        # Explicit test mode (or local development without a courier token).
         short = uuid.uuid4().hex[:10].upper()
-        tracking_number = f"MOCK{short}"
-        label_url = f"/mock-labels/{campaign['id']}.pdf"
-        courier_name = "Shiprocket (mock)"
+        tracking_number = f"TEST{short}"
+        label_url = None
+        courier_name = "Test shipment (no courier booking)"
     # ───────────────────────────────────────────────────────────────────────────
 
     shipment_doc = {
@@ -13427,6 +13434,7 @@ async def create_shipping_label(deal_id: str, data: ShipLabelRequest, current_us
         "courier_name": courier_name,
         "label_url": label_url,
         "label_error": None,
+        "is_test": not bool(delhivery_token()),
         "courier_status": "label_generated",
         "status": "awaiting_pickup",
         "label_generated_at": now_iso(),
@@ -13434,8 +13442,12 @@ async def create_shipping_label(deal_id: str, data: ShipLabelRequest, current_us
     }
     await db.shipments.update_one(await shipment_match_filter(campaign["id"], creator_id), {"$set": shipment_doc}, upsert=True)
     await insert_deal_activity(campaign, "brand", current_user.get("nickname", "Brand"), "label_generated",
+                               "Test shipment created. No courier booked or charged." if shipment_doc["is_test"] else
                                "Shipping label generated. Awaiting courier pickup.", creator_id=creator_id)
-    await insert_deal_system_message(campaign, "The brand generated a shipping label. The product will be picked up by the courier shortly.", creator_id=creator_id)
+    await insert_deal_system_message(campaign,
+                                    "Test shipment created. No real courier pickup is scheduled and no courier charge is made."
+                                    if shipment_doc["is_test"] else
+                                    "The brand generated a shipping label. The product will be picked up by the courier shortly.", creator_id=creator_id)
 
     # Brand-safe response: product + tracking + label, but NOT the creator's address.
     return {
@@ -13453,7 +13465,7 @@ async def generate_saved_shipping_label(campaign: dict, creator_id: str):
     if sh.get("tracking_number"):
         return {"tracking_number": sh["tracking_number"], "label_url": sh.get("label_url"),
                 "courier_name": sh.get("courier_name")}
-    if not delhivery_token():
+    if not shipping_test_mode() and not delhivery_token():
         raise HTTPException(status_code=503, detail="Delhivery is not configured on the server")
     if not sh.get("delivery_address") or not sh.get("pickup_address"):
         raise HTTPException(status_code=400, detail="Both parties must confirm their shipping addresses first")
@@ -13480,7 +13492,7 @@ async def generate_saved_shipping_label(campaign: dict, creator_id: str):
 
 async def auto_generate_shipping_label(campaign: dict, creator_id: str):
     sh = await find_shipment(campaign["id"], creator_id) or {}
-    if not delhivery_token() or sh.get("tracking_number") or not all(
+    if (not shipping_test_mode() and not delhivery_token()) or sh.get("tracking_number") or not all(
         sh.get(key) for key in ("pickup_address", "delivery_address", "product")
     ):
         return None
@@ -14087,7 +14099,7 @@ async def get_shipment(campaign_id: str, creator_id: Optional[str] = None, curre
     # someone actually opens the shipment, at most once per 30 minutes.
     # ponytail: view-triggered polling; move to a scheduled job if brands complain
     # that statuses lag while nobody is looking.
-    if shipment.get("courier_name") == "Delhivery" and shipment.get("tracking_number") \
+    if not shipping_test_mode() and shipment.get("courier_name") == "Delhivery" and shipment.get("tracking_number") \
             and shipment.get("status") not in ("delivered", "received", "returned", "lost"):
         last_sync = shipment.get("courier_synced_at") or ""
         stale_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()

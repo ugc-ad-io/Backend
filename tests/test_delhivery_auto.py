@@ -15,7 +15,8 @@ def namespace(shipment):
     names = {'generate_saved_shipping_label', 'auto_generate_shipping_label'}
     nodes = [n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name in names]
     ns = dict(HTTPException=CourierError, find_shipment=AsyncMock(return_value=shipment),
-              delhivery_token=lambda: 'configured', ShipLabelRequest=lambda **kw: kw,
+              delhivery_token=lambda: 'configured', shipping_test_mode=lambda: False,
+              ShipLabelRequest=lambda **kw: kw,
               person_deal_id=lambda c, uid: c['id'] + '~' + uid,
               create_shipping_label=AsyncMock(return_value={'tracking_number': 'AWB123'}),
               shipment_match_filter=AsyncMock(return_value={'creator_id': 'creator-b'}),
@@ -45,6 +46,14 @@ def test_missing_confirmation_waits():
     ns = namespace({**READY, 'delivery_address': None})
     assert asyncio.run(ns['auto_generate_shipping_label'](CAMPAIGN, 'creator-b')) is None
     ns['create_shipping_label'].assert_not_called()
+
+
+def test_test_mode_generates_simulated_label_without_courier_credentials():
+    ns = namespace(READY)
+    ns['shipping_test_mode'] = lambda: True
+    ns['delhivery_token'] = lambda: ''
+    assert asyncio.run(ns['auto_generate_shipping_label'](CAMPAIGN, 'creator-b'))['tracking_number'] == 'AWB123'
+    ns['create_shipping_label'].assert_awaited_once()
 
 
 def test_existing_awb_reused():
