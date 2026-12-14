@@ -16897,7 +16897,7 @@ def notification_query(user, unread=False):
     if user.get("role") == UserRole.BUSINESS:
         query["$or"] = [
             {"created_by": {"$nin": [None, "", "system"]}},
-            {"title": {"$not": re.compile(r"^(?:KYC\b|Confirm your delivery address$)|you['\u2019]ve been selected", re.I)}},
+            {"title": {"$not": re.compile(r"^(?:KYC\b|Confirm your delivery address$)|you['’]ve been selected", re.I)}},
         ]
     return query
 
