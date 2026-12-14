@@ -55,7 +55,7 @@ def env(monkeypatch):
     for cid in (a, b):
         run(server.db.work_submissions.insert_one({
             "id": f"w-{cid[:4]}", "campaign_id": "mc1", "creator_id": cid, "status": "submitted",
-            "work_files": ["v.mp4"], "submitted_at": "2026-10-12T10:00:00+00:00", "revisions": []}))
+            "work_files": ["v.mp4"], "submitted_at": server.now_iso(), "revisions": []}))
 
     def deal_id(creator_id):
         return server.person_deal_id(camp, creator_id)

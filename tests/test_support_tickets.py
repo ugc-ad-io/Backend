@@ -166,6 +166,27 @@ async def test_admin_fanout_and_reads_respect_current_role_permissions(desk):
     assert {n['user_id'] for n in await db.in_app_notifications.find({'title': 'Withdrawal requested'}).to_list(None)} == {'founder', 'finance'}
 
 
+async def test_notification_pages_apply_permissions_before_offset_and_filter_unread(desk):
+    db, _, _, _ = desk
+    actor = {'id': 'kyc-admin', 'role': 'admin', 'admin_role': 'custom', 'admin_caps': ['manage_kyc'], 'admin_scope': 'creator'}
+    await db.in_app_notifications.insert_many([
+        {'id': f'kyc-{i:03}', 'user_id': actor['id'], 'title': 'New KYC submission', 'read': i % 2 == 0, 'created_at': '2026-12-12'}
+        for i in range(65)
+    ] + [
+        {'id': 'hidden', 'user_id': actor['id'], 'title': 'Withdrawal requested', 'read': False, 'created_at': '2026-12-13'},
+        {'id': 'foreign', 'user_id': 'someone-else', 'title': 'New KYC submission', 'read': False, 'created_at': '2026-12-13'},
+    ])
+    first = await server.get_my_notifications(actor)
+    second = await server.get_my_notifications(actor, offset=50)
+    assert len(first) == 50 and len(second) == 15
+    assert not {n['id'] for n in first} & {n['id'] for n in second}
+    assert second[0]['id'] == 'kyc-014'
+    unread = await server.get_my_notifications(actor, offset=30, limit=10, unread_only=True)
+    assert [n['id'] for n in unread] == ['kyc-003', 'kyc-001']
+    with pytest.raises(HTTPException):
+        await server.get_my_notifications(actor, offset=-1)
+
+
 async def test_legacy_notifications_and_unread_count_do_not_leak_other_features(desk):
     db, _, _, _ = desk
     actor = {'id': 'kyc-admin', 'role': 'admin', 'admin_role': 'custom', 'admin_caps': ['manage_kyc'], 'admin_scope': 'creator'}

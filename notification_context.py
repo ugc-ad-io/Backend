@@ -1,6 +1,6 @@
 """Attach explicit campaign/creator context to notifications on every channel."""
 import re
-from urllib.parse import parse_qs, urlsplit, unquote
+from urllib.parse import parse_qs, urlsplit, unquote, urlencode, urlunsplit
 
 
 async def enrich_notification_context(db, notifications):
@@ -68,6 +68,11 @@ async def enrich_notification_context(db, notifications):
         creator_name = ', '.join(names) or ctx.get('creator_name') or item.get('creator_name')
         if cid:
             item['campaign_id'] = campaign.get('id') or cid
+            link = urlsplit(item.get('link') or '')
+            if link.path == '/dashboard/business/pending-bids':
+                query = parse_qs(link.query)
+                query['campaign'] = [item['campaign_id']]
+                item['link'] = urlunsplit((link.scheme, link.netloc, link.path, urlencode(query, doseq=True), link.fragment))
         if title:
             item['campaign_title'] = title
         if creator_id:

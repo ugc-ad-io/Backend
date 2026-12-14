@@ -57,7 +57,7 @@ from campaign_helpers import (
 )
 import admin_caps
 import sales_module as sales
-from portfolio_helpers import creator_portfolio
+from portfolio_helpers import creator_portfolio, creator_delivery_days
 from notification_links import notification_email_url
 from review_helpers import received_review_query, review_summary
 from notification_context import enrich_notification_context
@@ -414,13 +414,25 @@ class CampaignCreate(BaseModel):
 class BidCreate(BaseModel):
     campaign_id: str
     amount: float
-    proposal: str
-    estimated_delivery_days: int
+    proposal: str = Field(min_length=1, max_length=1000)
+    estimated_delivery_days: int = Field(ge=1, le=14)
     # Split pricing for briefs where the CREATOR (not UGC.ad) cuts the edited file.
     # When sent, `amount` is recomputed server-side as raw + edited, so every place
     # that reads bid['amount'] (escrow, commission, dashboards) keeps working.
     raw_amount: Optional[float] = None
     edited_amount: Optional[float] = None
+
+    @validator('estimated_delivery_days', pre=True)
+    def whole_delivery_days(cls, value):
+        if isinstance(value, bool) or not re.fullmatch(r'\d+', str(value)):
+            raise ValueError('Delivery must be a whole number from 1 to 14 days.')
+        return value
+
+    @validator('proposal')
+    def meaningful_proposal(cls, value):
+        if not value.strip():
+            raise ValueError('Describe why you are a good fit for this brief.')
+        return value.strip()
 
 class ChatMessage(BaseModel):
     recipient_id: str
@@ -1688,12 +1700,16 @@ FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://www.ugcad.io")
 
 def _notification_email_html(title: str, message: str, link: Optional[str], name: Optional[str]) -> str:
     cta = ""
+    if re.match(r'^kyc\b', title, re.I):
+        link = '/kyc'
     if link:
-        url = notification_email_url(link, os.environ.get("FRONTEND_URL") or FRONTEND_URL)
+        base = (os.environ.get('FRONTEND_URL') or FRONTEND_URL or 'https://ugcad.io').rstrip('/')
+        url = notification_email_url(link, base)
+        cta_label = 'View KYC status' if re.match(r'^kyc\b', title, re.I) else 'Open UGCad.io'
         cta = (
             f'<p style="margin:24px 0"><a href="{html.escape(url, quote=True)}" '
             'style="background:#07074e;color:#fff;padding:12px 22px;border-radius:8px;'
-            'text-decoration:none;font-weight:600;display:inline-block">Open UGCad.io</a></p>'
+            f'text-decoration:none;font-weight:600;display:inline-block">{cta_label}</a></p>'
         )
     greeting = f"Hi {name}," if name else "Hi,"
     return (
@@ -3260,18 +3276,22 @@ def normalize_escrow(escrow: Optional[dict], my_bid: Optional[dict], state: Opti
         "on_hold": "on_hold",
         "disputed": "on_hold"
     }
-    deductions = escrow.get('deductions') or [
+    deductions = list(escrow.get('deductions') or [
         {"label": "TDS", "amount": 0},
         {"label": "Penalty", "amount": 0}
-    ]
+    ])
     net_payable = escrow.get('net_payable')
     if net_payable is None:
-        net_payable = amount - sum(float(item.get('amount') or 0) for item in deductions)
+        if not any(re.search(r'commission|platform fee', str(item.get('label') or ''), re.I) for item in deductions):
+            commission = escrow.get('commission_amount')
+            deductions.insert(0, {"label": "Commission", "amount": float(commission) if commission is not None else creator_commission(amount)})
+        net_payable = max(0, round(amount - sum(float(item.get('amount') or 0) for item in deductions), 2))
     return {
         "status": status_map.get(status_value, "held"),
         "held_amount": amount,
         "currency": escrow.get('currency') or "INR",
         "net_payable": net_payable,
+        "creator_commission_percent": commission_percent(),
         "deductions": deductions,
         "estimated_payout_at": escrow.get('estimated_payout_at') or escrow.get('released_at')
     }
@@ -3432,6 +3452,7 @@ def compute_deal_state(campaign: dict, shipment: Optional[dict], receipt: dict, 
         (work or {}).get('due_at') or
         (shipment or {}).get('expected_delivery_at') or
         (shipment or {}).get('expected_delivery') or
+        campaign.get('creator_deadline') or
         campaign.get('deadline') or
         campaign.get('due_date')
     )
@@ -3649,6 +3670,7 @@ async def build_deal_response(context: dict, viewer: dict) -> dict:
     campaign = context['campaign']
     creator = context['creator']
     brand = context['brand']
+    campaign = await with_creator_deadline(campaign, creator['id'])
     normalized_shipment = normalize_shipment(campaign, context['shipment'])
     normalized_receipt = normalize_receipt(context['shipment'], context['receipt'])
     state = compute_deal_state(campaign, context['shipment'], normalized_receipt, context['work'], context['escrow'], context['action_cards'],
@@ -4657,11 +4679,7 @@ def creator_directory_public_view(creator: dict, deliverables_completed: int) ->
             profile.get("expectedPayout"),
         ) or "",
         # Typical turnaround the creator set on their profile; brand cards show "N-day delivery".
-        "delivery_days": _positive_days(
-            profile.get("delivery_days"),
-            (profile.get("rate_card") or {}).get("delivery_days"),
-            profile.get("deliveryDays"),
-        ),
+        "delivery_days": creator_delivery_days(creator),
         "level": cf.normalize_level(creator.get("level")),
         "level_label": cf.CREATOR_LEVELS[cf.normalize_level(creator.get("level"))]["label"],
     }
@@ -6941,22 +6959,22 @@ async def submit_kyc(data: Dict[str, Any] = Body(...), current_user: dict = Depe
     name = str(data.get("full_legal_name") or data.get("name_on_pan") or "").strip()
     pan = str(data.get("pan_number") or "").strip().upper()
     aadhaar = re.sub(r"\D", "", str(data.get("aadhaar_number") or ""))
-    dob = str(data.get("date_of_birth") or "").strip()[:10]
+    dob = str(data.get("date_of_birth") or "").strip()
     gender = str(data.get("gender") or "").strip().lower()
     if any(char.isdigit() for char in name):
         raise HTTPException(status_code=400, detail="Your full legal name cannot contain numbers.")
     if not name or sum(c.isalpha() for c in name) < 2 or not all(c.isalpha() or unicodedata.category(c).startswith("M") or c.isspace() or c in "'- .\u2019" for c in name):
         raise HTTPException(status_code=400, detail="Enter your full legal name using letters.")
-    if not PAN_RE.match(pan):
-        raise HTTPException(status_code=400, detail="PAN must look like ABCDE1234F.")
     # Aadhaar is optional per spec; if given it must be valid.
     if aadhaar and not aadhaar_valid(aadhaar):
         raise HTTPException(status_code=400, detail="That Aadhaar number is not valid.")
-    age = age_years(dob)
+    age = age_years(dob) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", dob) else None
     if age is None or age > 120:
         raise HTTPException(status_code=400, detail="Enter a valid date of birth.")
     if age < 18:
         raise HTTPException(status_code=400, detail="You must be at least 18 to receive payouts.")
+    if not re.fullmatch(r'[A-Z]{3}P[A-Z](?!0000)[0-9]{4}[A-Z]', pan):
+        raise HTTPException(status_code=400, detail="Enter a valid individual PAN (for example, ABCPD1234F).")
     if gender not in ("male", "female", "other", "prefer_not_to_say"):
         raise HTTPException(status_code=400, detail="Select your gender.")
 
@@ -6996,6 +7014,24 @@ async def submit_kyc(data: Dict[str, Any] = Body(...), current_user: dict = Depe
     if not pan_doc:
         raise HTTPException(status_code=400, detail="Upload a photo of your PAN card.")
 
+    async def checked_document(value, label, required=False):
+        if not value:
+            if required:
+                raise HTTPException(400, f"Upload your {label}.")
+            return ""
+        # Use only this creator's uploaded documents, never arbitrary pasted URLs.
+        path = urlparse(value).path
+        upload = await db.uploaded_files.find_one({
+            "uploaded_by": current_user["id"], "file_url": {"$in": [value, path]},
+        })
+        if not upload or upload.get("kind") not in ("image", "pdf") or int(upload.get("size") or 0) > 5 * 1024 * 1024:
+            raise HTTPException(400, f"Upload an image or PDF of your {label}, up to 5MB, from this account.")
+        return upload["file_url"]
+
+    pan_doc = await checked_document(pan_doc, "PAN card", required=True)
+    aadhaar_front = await checked_document(str(data.get("aadhaar_front_url") or "").strip(), "Aadhaar front")
+    aadhaar_back = await checked_document(str(data.get("aadhaar_back_url") or "").strip(), "Aadhaar back")
+
     kyc = {
         "status": "pending",
         "full_legal_name": name,
@@ -7007,8 +7043,8 @@ async def submit_kyc(data: Dict[str, Any] = Body(...), current_user: dict = Depe
         "address": {"line": addr_line, "city": city, "state": state, "pincode": pincode},
         "payout_method": "upi" if upi else "bank",
         "pan_doc_url": pan_doc,
-        "aadhaar_front_url": str(data.get("aadhaar_front_url") or "").strip(),
-        "aadhaar_back_url": str(data.get("aadhaar_back_url") or "").strip(),
+        "aadhaar_front_url": aadhaar_front,
+        "aadhaar_back_url": aadhaar_back,
         "selfie_url": selfie,
         "submitted_at": now_iso(),
         "rejection_reason": None,
@@ -8062,12 +8098,17 @@ async def enrich_bids_with_creator_names(campaigns: list) -> None:
     users = await db.users.find(
         {"id": {"$in": list(missing_ids)}},
         {"_id": 0, "id": 1, "nickname": 1, "full_name": 1, "business_name": 1,
-         "profile.business_name": 1, "profile.full_name": 1, "profile.fullName": 1, "kyc_verified": 1},
+         "profile": 1, "profile_photo": 1, "profile_picture": 1, "portfolio": 1, "kyc_verified": 1},
     ).to_list(10000)
     name_by_id = {u.get("id"): person_display_name(u, u.get("nickname") or "Creator") for u in users}
     verified_by_id = {u.get("id"): bool(u.get("kyc_verified")) for u in users}
+    media_by_id = {u.get("id"): creator_directory_public_view(u, 0) for u in users}
     for c in campaigns:
         for bid in (c.get("bids") or []):
+            media = media_by_id.get(bid.get("creator_id"), {})
+            bid["creator_photo"] = media.get("profile_photo", "")
+            bid["portfolio_preview"] = media.get("portfolio_preview", "")
+            bid["portfolio_video"] = media.get("portfolio_video", "")
             bid["creator_kyc_verified"] = verified_by_id.get(bid.get("creator_id"), False)
             if not bid.get("creator_name") and bid.get("creator_id") in name_by_id:
                 bid["creator_name"] = name_by_id[bid["creator_id"]]
@@ -8082,6 +8123,26 @@ _CREATOR_SCOPED_STATUSES = {
 }
 
 
+async def with_creator_deadline(campaign: dict, creator_id: str) -> dict:
+    hired = selected_creator_ids(campaign)
+    if creator_id in hired:
+        own_deadline = (campaign.get("creator_delivery_deadlines") or {}).get(creator_id)
+        if not own_deadline:
+            bid = next((b for b in campaign.get("bids", []) if b.get("creator_id") == creator_id), {})
+            date_escrow = await db.escrow.find_one(
+                {"campaign_id": campaign["id"], "creator_id": creator_id}, {"created_at": 1})
+            started = parse_iso((date_escrow or {}).get("created_at") or campaign.get("work_started_at"))
+            try:
+                days = int(bid.get("estimated_delivery_days") or 0)
+            except (TypeError, ValueError, OverflowError):
+                days = 0
+            if started and 1 <= days <= 14:
+                own_deadline = (started + timedelta(days=days)).isoformat()
+        if own_deadline:
+            campaign = {**campaign, "creator_deadline": own_deadline}
+    return campaign
+
+
 async def scope_campaign_to_creator(campaign: dict, creator_id: str) -> dict:
     """What THIS creator should see of a brief with more than one hired creator.
 
@@ -8092,6 +8153,7 @@ async def scope_campaign_to_creator(campaign: dict, creator_id: str) -> dict:
     campaign_rollup_status does it for the brand, but from this creator's own work and
     payout only. Single-creator briefs, and briefs still hiring, are returned untouched."""
     hired = selected_creator_ids(campaign)
+    campaign = await with_creator_deadline(campaign, creator_id)
     status = str(getattr(campaign.get("status"), "value", campaign.get("status")) or "")
     if len(hired) < 2 or creator_id not in hired or status not in _CREATOR_SCOPED_STATUSES:
         return campaign
@@ -8466,7 +8528,7 @@ async def submit_bid(campaign_id: str, data: BidCreate, current_user: dict = Dep
             campaign["business_id"],
             "New bid on your campaign",
             f"{person_display_name(current_user, 'A creator')} placed a bid of ₹{int(data.amount or 0):,} on '{campaign.get('title', 'your campaign')}'.",
-            link="/dashboard/business/pending-bids",
+            link=f"/dashboard/business/pending-bids?campaign={campaign_id}",
             ntype="info",
             context={'campaign': campaign, 'creator_id': current_user['id']},
         )
@@ -8553,6 +8615,40 @@ async def get_my_bids(current_user: dict = Depends(get_current_user)):
 
     return result
 
+async def hire_cost_quote(campaign, selected_bid, current_user):
+    owner = await db.users.find_one({"id": _brand_ws_id(current_user)}, {"_id": 0}) or current_user
+    amount = to_float(selected_bid.get("amount"))
+    fee = 0 if campaign.get("selection_funded") else brand_commission(amount, owner)
+    total = round(amount + fee, 2)
+    reservation = await db.escrow.find_one({"campaign_id": campaign["id"], "status": "reserved"}, {"_id": 0})
+    slot = 0
+    if reservation:
+        slots = max(1, int(reservation.get("slots_total") or campaign.get("creators_wanted") or 1))
+        slot = to_float(reservation.get("slot_amount")) or round(to_float(reservation.get("reserved_amount") or reservation.get("amount")) / slots, 2)
+    debit = round(max(0, total - slot), 2)
+    refund = round(max(0, slot - total), 2)
+    return {
+        "amount": amount, "platform_fee": fee,
+        "fee_percent": 0 if campaign.get("selection_funded") else sales.brand_fee_percent(owner, commission_percent()),
+        "total_cost": total, "reserved_applied": min(slot, total),
+        "wallet_deduction": debit, "wallet_refund": refund,
+        "wallet_balance": to_float(owner.get("balance")),
+        "wallet_after": round(to_float(owner.get("balance")) - debit + refund, 2),
+    }
+
+
+@api_router.get("/campaigns/{campaign_id}/hire-quote")
+async def get_hire_quote(campaign_id: str, creator_id: str, current_user: dict = Depends(get_current_user)):
+    campaign = await db.campaigns.find_one({"id": campaign_id}, {"_id": 0})
+    if not campaign or campaign.get("business_id") != _brand_ws_id(current_user):
+        raise HTTPException(status_code=403, detail="Not authorized")
+    ensure_campaign_hiring_available(campaign)
+    bid = next((b for b in campaign.get("bids", []) if b.get("creator_id") == creator_id), None)
+    if not bid:
+        raise HTTPException(status_code=404, detail="Bid not found")
+    return await hire_cost_quote(campaign, bid, current_user)
+
+
 @api_router.post("/campaigns/{campaign_id}/select-creator")
 async def select_creator(campaign_id: str, creator_id: str, current_user: dict = Depends(get_current_user)):
     campaign = await db.campaigns.find_one({"id": campaign_id})
@@ -8589,8 +8685,9 @@ async def select_creator(campaign_id: str, creator_id: str, current_user: dict =
 
     escrow_id = str(uuid.uuid4())
     deal_amount = float(selected_bid['amount'])
-    brand_fee = 0 if campaign.get('selection_funded') else brand_commission(deal_amount, current_user)
-    brand_total = round(deal_amount + brand_fee, 2)
+    quote = await hire_cost_quote(campaign, selected_bid, current_user)
+    brand_fee = quote['platform_fee']
+    brand_total = quote['total_cost']
 
     # The campaign budget was reserved on the wallet at post time — ONE slot's worth
     # per creator the brief wants to hire. Draw down this creator's single slot from
@@ -8652,7 +8749,7 @@ async def select_creator(campaign_id: str, creator_id: str, current_user: dict =
         "creator_id": creator_id,
         "amount": deal_amount,
         "brand_commission_amount": brand_fee,
-        "brand_commission_percent": 0 if campaign.get('selection_funded') else sales.brand_fee_percent(current_user, commission_percent()),
+        "brand_commission_percent": quote['fee_percent'],
         "brand_charged": brand_total,
         "reserved_amount": slot_amount,
         "funded": funded,
@@ -8673,6 +8770,10 @@ async def select_creator(campaign_id: str, creator_id: str, current_user: dict =
         "escrow_id": escrow_id,
         "status": CampaignStatus.IN_PROGRESS if fully_staffed else CampaignStatus.ACTIVE,
     }
+    agreed_days = int(selected_bid.get("estimated_delivery_days") or 0)
+    if 1 <= agreed_days <= 14:
+        set_fields[f"creator_delivery_deadlines.{creator_id}"] = (
+            parse_iso(escrow_doc["created_at"]) + timedelta(days=agreed_days)).isoformat()
     if first_pick:
         set_fields["work_started_at"] = datetime.now(timezone.utc).isoformat()
     await db.campaigns.update_one(
@@ -8816,6 +8917,10 @@ You can now communicate directly with {creator_display} to coordinate the work. 
         # What the brand paid for this hire (budget + brand commission), and whether the money was
         # really taken: funded=False means the wallet was short and the clients should prompt a recharge.
         "amount_charged": brand_total,
+        "platform_fee": brand_fee,
+        "wallet_deduction": quote['wallet_deduction'],
+        "reserved_applied": quote['reserved_applied'],
+        "wallet_refund": quote['wallet_refund'],
         "funded": funded,
     }
 
@@ -9579,6 +9684,7 @@ async def activate_countered_private_deal(card: dict, campaign: dict) -> Optiona
     except ValueError:
         agreed_date = None  # Older clients send relative timelines such as "7 days".
     if agreed_date:
+        update[f"creator_delivery_deadlines.{creator['id']}"] = agreed_date
         update.update({key: agreed_date for key in ("due_date", "deadline", "draft_delivery_by", "delivery_date")})
     revisions = str((card.get("fields") or {}).get("revisions") or "").strip()
     if revisions.isdigit():
@@ -10559,6 +10665,8 @@ async def announce_submission(campaign: dict, creator: dict, stage: Optional[str
         )
 
 def deal_deadline_iso(campaign: dict, stage: Optional[str] = None) -> Optional[str]:
+    if campaign.get('creator_deadline'):
+        return campaign['creator_deadline']
     # Raw-stage work is due on the raw date; everything else on the final date.
     if stage == 'raw' and campaign.get('draft_delivery_by'):
         return campaign['draft_delivery_by']
@@ -10568,6 +10676,7 @@ def deal_deadline_iso(campaign: dict, stage: Optional[str] = None) -> Optional[s
 async def assess_late_delivery(creator_id: str, campaign: dict, work: dict) -> dict:
     """PRD 8.8: compare submission time to the brief deadline, record the offense
     (rolling 6-month window) and return the penalty for this deal's payout."""
+    campaign = await with_creator_deadline(campaign, creator_id)
     deadline = parse_iso(deal_deadline_iso(campaign, work.get('stage')))
     submitted = parse_iso(work.get('submitted_at') or work.get('created_at'))
     result = {"is_late": False, "severity": "on_time", "penalty_pct": 0, "offense_number": 0}
@@ -12744,6 +12853,9 @@ async def rule_dispute(dispute_id: str, data: DisputeRuling, current_user: dict 
             # Admin gave more time — the deal continues rather than ending.
             new_deadline = (datetime.now(timezone.utc) + timedelta(days=data.extension_days)).isoformat()
             campaign_update.update({"final_delivery_by": new_deadline, "due_date": new_deadline})
+            deadline_creator = deal_creator or campaign.get("selected_creator")
+            if deadline_creator:
+                campaign_update[f"creator_delivery_deadlines.{deadline_creator}"] = new_deadline
         elif money_back_to_brand and not multi:
             # Brand refunded in full, creator paid nothing → the deal is over.
             campaign_update.update({"status": "cancelled", "cancelled_at": now_iso()})
@@ -15618,6 +15730,43 @@ async def reject_withdrawal(withdrawal_id: str, reason: str, current_user: dict 
 
     return {"message": "Withdrawal rejected and amount refunded"}
 
+@api_router.post("/kyc/document")
+async def upload_kyc_document(file: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
+    if current_user.get('role') != UserRole.CREATOR:
+        raise HTTPException(403, 'Only creators upload KYC documents.')
+    content = await file.read(5 * 1024 * 1024 + 1)
+    if not content or len(content) > 5 * 1024 * 1024:
+        raise HTTPException(400, 'Upload an identity document up to 5MB.')
+    if file.content_type == 'application/pdf':
+        if not content.startswith(b'%PDF-') or b'%%EOF' not in content[-1024:]:
+            raise HTTPException(400, 'Upload a valid PDF of your identity document.')
+    elif (file.content_type or '').startswith('image/'):
+        try:
+            from PIL import Image
+            def check_image():
+                with Image.open(io.BytesIO(content)) as image:
+                    image.verify()
+            await asyncio.to_thread(check_image)
+        except Exception:
+            raise HTTPException(400, 'Upload a readable image of your identity document.')
+    else:
+        raise HTTPException(400, 'Upload an image or PDF of your identity document.')
+    # Identity documents contain numbers and addresses by design, so they must not
+    # pass through the chat uploader's contact-information filter.
+    kind = "pdf" if file.content_type == "application/pdf" else "image"
+    filename = f"{current_user['id']}_{uuid.uuid4()}{Path(file.filename or '').suffix}"
+    upload_dir = Path(os.environ.get("UPLOAD_DIR", str(ROOT_DIR / "uploads")))
+    upload_dir.mkdir(exist_ok=True)
+    file_url = persist_file(content, filename, kind=kind, local_dir=upload_dir,
+                            public_path=f"/uploads/{filename}", cloud_folder="ugcad/uploads")
+    metadata = {"id": str(uuid.uuid4()), "file_url": file_url, "filename": filename,
+                "original_filename": file.filename, "content_type": file.content_type,
+                "size": len(content), "kind": kind, "uploaded_by": current_user["id"],
+                "created_at": now_iso(), "purpose": "kyc"}
+    await db.uploaded_files.insert_one(metadata)
+    return {key: value for key, value in metadata.items() if key != "_id"}
+
+
 @api_router.post("/upload/file")
 async def upload_file(file: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
     """Upload files for profiles, portfolios, and chat attachments."""
@@ -16714,8 +16863,21 @@ async def _recover_address_notifications_safely(current_user: dict):
         logger.exception("Address notification recovery failed for user %s", current_user["id"])
 
 
+def notification_query(user, unread=False):
+    query = {"user_id": user["id"]}
+    if unread:
+        query["read"] = False
+    if user.get("role") == UserRole.BUSINESS:
+        query["$or"] = [
+            {"created_by": {"$nin": [None, "", "system"]}},
+            {"title": {"$not": re.compile(r"^(?:KYC\b|Confirm your delivery address$)|you['\u2019]ve been selected", re.I)}},
+        ]
+    return query
+
+
 @api_router.get("/notifications/my-notifications")
-async def get_my_notifications(current_user: dict = Depends(get_current_user), background_tasks: BackgroundTasks = None):
+async def get_my_notifications(current_user: dict = Depends(get_current_user), background_tasks: BackgroundTasks = None,
+                               offset: int = 0, limit: int = 50, unread_only: bool = False):
     """Get current user's in-app notifications.
 
     The "Admin" chip is driven by `source == 'admin'`, which the broadcast endpoint
@@ -16724,14 +16886,21 @@ async def get_my_notifications(current_user: dict = Depends(get_current_user), b
     both brands and creators. Derive the tag here from `created_by`: if an admin
     authored it, surface it as an admin message - retroactively, with no migration.
     """
+    if offset < 0 or not 1 <= limit <= 200:
+        raise HTTPException(400, 'Invalid notification pagination')
+    query = notification_query(current_user, unread_only)
     if current_user.get('role') == UserRole.ADMIN:
         from admin_notification_access import admin_can_receive, notification_destination
         visible = []
-        async for notification in db.in_app_notifications.find({'user_id': current_user['id']}, {'_id': 0}).sort('created_at', -1):
+        skipped = 0
+        async for notification in db.in_app_notifications.find(query, {'_id': 0}).sort([('created_at', -1), ('id', -1)]):
             if admin_can_receive(current_user, notification):
+                if skipped < offset:
+                    skipped += 1
+                    continue
                 notification['link'] = notification_destination(notification)
                 visible.append(notification)
-                if len(visible) == 50:
+                if len(visible) == limit:
                     break
         return visible
     if background_tasks is not None:
@@ -16739,9 +16908,9 @@ async def get_my_notifications(current_user: dict = Depends(get_current_user), b
     else:
         await recover_missing_address_notifications(current_user)
     notifications = await db.in_app_notifications.find(
-        {"user_id": current_user['id']},
+        query,
         {"_id": 0}
-    ).sort("created_at", -1).limit(50).to_list(50)
+    ).sort([('created_at', -1), ('id', -1)]).skip(offset).limit(limit).to_list(limit)
 
     await enrich_notification_context(db, notifications)
     # Resolve the distinct human authors once (usually 0-2 ids), then tag any
@@ -16783,10 +16952,7 @@ async def get_unread_count(current_user: dict = Depends(get_current_user)):
         async for notification in db.in_app_notifications.find({'user_id': current_user['id'], 'read': False}, {'_id': 0}):
             count += int(admin_can_receive(current_user, notification))
         return {'count': count}
-    count = await db.in_app_notifications.count_documents({
-        "user_id": current_user['id'],
-        "read": False
-    })
+    count = await db.in_app_notifications.count_documents(notification_query(current_user, True))
     return {"count": count}
 
 @api_router.patch("/notifications/{notification_id}/read")
@@ -19236,11 +19402,14 @@ async def payout_overview(current_user: dict = Depends(get_current_user)):
     async for c in db.campaigns.find({"selected_creator": uid}, {"_id": 0, "id": 1}):
         if c.get("id"):
             camp_ids.append(c["id"])
-    escrows = await db.escrow.find({"campaign_id": {"$in": camp_ids}}, {"_id": 0}).to_list(2000) if camp_ids else []
+    escrows = await db.escrow.find({"$or": [
+        {"creator_id": uid},
+        {"campaign_id": {"$in": camp_ids}, "creator_id": {"$in": [None, ""]}, "status": {"$ne": "reserved"}},
+    ]}, {"_id": 0}).to_list(2000)
 
     def payout(e):
         return to_float(e.get("net_payable") if e.get("net_payable") is not None
-                        else (e.get("creator_payout") if e.get("creator_payout") is not None else e.get("amount")))
+                        else (e.get("creator_payout") if e.get("creator_payout") is not None else normalize_escrow(e, None)["net_payable"]))
 
     released = [e for e in escrows if e.get("status") == "released"]
     held = [e for e in escrows if e.get("status") in ("held", "queued", "on_hold")]

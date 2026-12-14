@@ -1,6 +1,28 @@
 """Read every saved portfolio shape without dropping clips or their metadata."""
 import re
 
+
+def creator_delivery_days(user):
+    """Saved typical delivery takes precedence over legacy signup clip metadata."""
+    def positive(value):
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            return None
+        try:
+            days = float(re.sub(r"\s*days?$", "", str(value).strip(), flags=re.I))
+            return int(days) if days > 0 and days.is_integer() else None
+        except (ValueError, OverflowError):
+            return None
+
+    profile = user.get("profile") or {}
+    for value in (profile.get("delivery_days"), (profile.get("rate_card") or {}).get("delivery_days"),
+                  profile.get("deliveryDays"), user.get("delivery_days"), user.get("turnaround_days")):
+        days = positive(value)
+        if days:
+            return days
+    days = [positive(item.get("delivery", item.get("delivery_days")))
+            for item in creator_portfolio(user) if isinstance(item, dict)]
+    return max((day for day in days if day), default=None)
+
 def portfolio_url(item):
     if isinstance(item, str):
         return item
