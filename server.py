@@ -44,6 +44,7 @@ from twilio.base.exceptions import TwilioRestException
 # Import extended campaign models and helpers
 from campaign_models import CampaignCreateExtended, CampaignDraftCreate, CampaignUpdate
 from campaign_helpers import (
+    campaign_requires_shipment,
     validate_campaign_for_submission,
     normalize_campaign_response,
     prepare_campaign_for_storage,
@@ -2751,9 +2752,9 @@ def dashboard_stage(campaign: dict, work: Optional[dict], shipment: Optional[dic
         return {"stage": "revision_requested", "stage_label": "Revision Requested", "next_action": "await_revision", "next_action_label": "Await Revision"}
     if work_status == WorkStatus.APPROVED or status_value == CampaignStatus.COMPLETED:
         return {"stage": "completed", "stage_label": "Completed", "next_action": "none", "next_action_label": "None"}
-    if shipment_status in ["shipped", "in_transit", "delivered"]:
+    if campaign_requires_shipment(campaign) and shipment_status in ["shipped", "in_transit", "delivered"]:
         return {"stage": "in_transit", "stage_label": "In Transit", "next_action": "track", "next_action_label": "Track"}
-    if campaign.get("requires_shipment"):
+    if campaign_requires_shipment(campaign):
         return {"stage": "awaiting_shipment", "stage_label": "Awaiting Shipment", "next_action": "upload_shipment", "next_action_label": "Upload Shipment"}
     return {"stage": "in_progress", "stage_label": "In Progress", "next_action": "monitor", "next_action_label": "Monitor"}
 
@@ -3260,7 +3261,7 @@ def get_brief_sections(campaign: dict) -> List[dict]:
 
 
 def product_has_arrived(campaign: dict, shipment: Optional[dict], receipt: Optional[dict]) -> bool:
-    if not campaign.get('requires_shipment'):
+    if not campaign_requires_shipment(campaign):
         return False
     shipment, receipt = shipment or {}, receipt or {}
     status = str(shipment.get('courier_status') or shipment.get('status') or '').lower()
@@ -3272,7 +3273,7 @@ def require_product_arrival(context: dict):
         raise HTTPException(status_code=409, detail="You can report a damaged or wrong product only after delivery or confirming receipt.")
 
 def normalize_shipment(campaign: dict, shipment: Optional[dict]) -> dict:
-    shipment = shipment or {}
+    shipment = (shipment or {}) if campaign_requires_shipment(campaign) else {}
     raw_status = shipment.get('courier_status') or shipment.get('status')
     status_map = {
         "shipped": "shipped",
@@ -3281,7 +3282,7 @@ def normalize_shipment(campaign: dict, shipment: Optional[dict]) -> dict:
         "received": "delivered"
     }
     return {
-        "required": bool(campaign.get('requires_shipment')),
+        "required": bool(campaign_requires_shipment(campaign)),
         "tracking_id": shipment.get('tracking_id') or shipment.get('tracking_number'),
         "courier_name": shipment.get('courier_name') or shipment.get('courier'),
         "label_url": shipment.get('label_url'),
@@ -3439,7 +3440,8 @@ def compute_deal_state(campaign: dict, shipment: Optional[dict], receipt: dict, 
     single_creator = len(selected_creator_ids(campaign)) <= 1
     damaged = receipt.get('items_damaged') or any(card.get('type') == 'damage_report' and card.get('status') == 'open' for card in action_cards)
     disputed = any(card.get('type') in ['raise_dispute', 'escalate_to_admin'] and card.get('status') == 'open' for card in action_cards)
-    shipment_status = (shipment or {}).get('status') or (shipment or {}).get('courier_status')
+    requires_shipping = campaign_requires_shipment(campaign)
+    shipment_status = ((shipment or {}).get('status') or (shipment or {}).get('courier_status')) if requires_shipping else None
     work_status = (work or {}).get('status')
     escrow_status = (escrow or {}).get('status')
 
@@ -3459,7 +3461,7 @@ def compute_deal_state(campaign: dict, shipment: Optional[dict], receipt: dict, 
         state = "Awaiting Brand Response" if party == "brand" else "Awaiting Creator Response"
         action = "Waiting for the brand to respond to your counteroffer" if party == "brand" else "Accept or decline the brief"
         started = campaign.get('created_at')
-    elif damaged:
+    elif damaged and requires_shipping:
         state, party, action = "Damaged/Wrong Product Reported", "brand", "Resolve damage report"
         started = receipt.get('received_at') or now_iso()
     elif disputed:
@@ -3484,7 +3486,7 @@ def compute_deal_state(campaign: dict, shipment: Optional[dict], receipt: dict, 
     elif work_status == WorkStatus.SUBMITTED or (single_creator and campaign.get('status') == "work_submitted"):
         state, party, action = "Content Submitted - Awaiting Review", "brand", "Review submitted content"
         started = (work or {}).get('submitted_at')
-    elif receipt.get('received_at') or shipment_status == "received":
+    elif requires_shipping and (receipt.get('received_at') or shipment_status == "received"):
         state, party, action = "Received - Content in Progress", "creator", "Submit content"
         started = receipt.get('received_at') or (shipment or {}).get('received_at')
     elif shipment_status == "delivered":
@@ -3493,7 +3495,7 @@ def compute_deal_state(campaign: dict, shipment: Optional[dict], receipt: dict, 
     elif shipment_status in ["shipped", "in_transit"]:
         state, party, action = "Shipped - In Transit", "creator", "Track shipment"
         started = (shipment or {}).get('updated_at')
-    elif campaign.get('requires_shipment'):
+    elif campaign_requires_shipment(campaign):
         state, party, action = "Accepted - Awaiting Shipment", "brand", "Upload shipment tracking"
         started = campaign.get('work_started_at') or campaign.get('created_at')
     else:
@@ -3867,7 +3869,7 @@ async def build_deal_response(context: dict, viewer: dict) -> dict:
     # only do once the creator accepts). The creator must not see it before then.
     if viewer.get('id') == creator.get('id'):
         campaign_details.pop('brief_draft', None)
-    # Enable "Mark Received" whenever a real shipment exists and is shipped — not
+    # Enable "Mark Received" for a shipping brief with a shipped record — not
     # only when the requires_shipment flag is set (some briefs carry shipment data
     # without the flag, which previously left the button permanently disabled).
     _has_shipment_record = bool(
@@ -3875,7 +3877,7 @@ async def build_deal_response(context: dict, viewer: dict) -> dict:
         or normalized_shipment.get('courier_status')
         or normalized_shipment.get('required')
     )
-    can_mark_received = viewer.get('role') == UserRole.CREATOR and _has_shipment_record and normalized_shipment.get('courier_status') in ['delivered', 'shipped', 'in_transit'] and not normalized_receipt.get('received_at')
+    can_mark_received = campaign_requires_shipment(campaign) and viewer.get('role') == UserRole.CREATOR and _has_shipment_record and normalized_shipment.get('courier_status') in ['delivered', 'shipped', 'in_transit'] and not normalized_receipt.get('received_at')
     can_submit_content = viewer.get('role') == UserRole.CREATOR and creator['id'] == viewer['id'] and state['active_party'] == 'creator' and state['current_state'] in [
         "Received - Content in Progress",
         "Revision Requested",
@@ -5902,7 +5904,7 @@ async def get_business_dashboard(current_user: dict = Depends(get_current_user))
     pending_review_work = [work for work in work_submissions if work.get("status") == WorkStatus.SUBMITTED]
     shipment_needed = [
         campaign for campaign in selected_active_campaigns
-        if campaign.get("requires_shipment") and campaign.get("id") not in shipment_by_campaign
+        if campaign_requires_shipment(campaign) and campaign.get("id") not in shipment_by_campaign
     ]
     shipment_confirmations = [
         shipment for shipment in shipments
@@ -10618,7 +10620,7 @@ async def ensure_ready_for_content(campaign: dict, creator_id: Optional[str] = N
     if await private_invitation_pending(campaign):
         raise HTTPException(status_code=409, detail="Accept the private brief terms before submitting content. A pending counteroffer must be accepted first.")
     await ensure_not_disputed(campaign['id'], creator_id)
-    if campaign.get('requires_shipment'):
+    if campaign_requires_shipment(campaign):
         shipment = await find_shipment(campaign['id'], creator_id) if creator_id else await db.shipments.find_one({"campaign_id": campaign['id']}, {"_id": 0})
         receipt_query = {"campaign_id": campaign['id']}
         if creator_id:
@@ -12135,7 +12137,7 @@ async def submit_deal_receipt(deal_id: str, data: DealReceiptSubmit, current_use
     # A receipt can only be confirmed once the brand has actually shipped the
     # product. Without this guard the creator could "Mark Received" before any
     # shipment exists (PRD shipping flow).
-    if campaign.get('requires_shipment'):
+    if campaign_requires_shipment(campaign):
         shipment = context.get('shipment') or {}
         ship_status = shipment.get('courier_status') or shipment.get('status')
         if ship_status not in ('shipped', 'in_transit', 'delivered', 'received'):
@@ -13258,7 +13260,7 @@ def address_missing_fields(address: Optional[dict]) -> list:
 async def notify_confirm_delivery_address(campaign: dict, creator_id: Optional[str], *, in_app_only: bool = False):
     """Ask the hired creator to confirm where the product should be couriered, in-app and
     by email, so the UGC.ad team can schedule the delivery. Once per creator per brief."""
-    if not creator_id or not campaign or not campaign.get("requires_shipment"):
+    if not creator_id or not campaign or not campaign_requires_shipment(campaign):
         return
     shipment = (await find_shipment(campaign["id"], creator_id) or {}) if in_app_only else {}
     link = f"/my-deals?campaign={campaign['id']}"
@@ -13464,7 +13466,7 @@ async def create_shipping_label(deal_id: str, data: ShipLabelRequest, current_us
         raise HTTPException(status_code=400, detail="Select a creator before requesting a shipping label")
     if campaign.get("status") in ["rejected", "cancelled", "banned", "paused"] or campaign.get("booking_status") == "declined":
         raise HTTPException(status_code=400, detail="This campaign is closed and cannot request shipment")
-    if not campaign.get("requires_shipment"):
+    if not campaign_requires_shipment(campaign):
         raise HTTPException(status_code=400, detail="This deal does not require a shipment")
 
     creator = await db.users.find_one({"id": creator_id}, {"_id": 0}) or {}
@@ -13600,7 +13602,7 @@ async def request_shipment(deal_id: str, data: ShipLabelRequest, current_user: d
     campaign, creator_id = await get_brand_deal_context(deal_id, current_user)
     if campaign.get("status") in ["rejected", "cancelled", "banned"] or campaign.get("booking_status") == "declined":
         raise HTTPException(status_code=400, detail="This campaign is closed and cannot request shipment")
-    if not campaign.get("requires_shipment"):
+    if not campaign_requires_shipment(campaign):
         raise HTTPException(status_code=400, detail="This deal does not require a shipment")
 
     creator = await db.users.find_one({"id": creator_id}, {"_id": 0}) or {}
@@ -14094,7 +14096,7 @@ async def receive_shipment(data: ShipmentReceive, current_user: dict = Depends(g
 
     # A creator only ever acts on their own shipment — never trust a client-supplied id here.
     creator_id = current_user['id']
-    if campaign.get('requires_shipment'):
+    if campaign_requires_shipment(campaign):
         shipment = await find_shipment(data.campaign_id, creator_id) or {}
         if (shipment.get('courier_status') or shipment.get('status')) not in ('shipped', 'in_transit', 'delivered', 'received'):
             raise HTTPException(400, "The brand hasn't shipped the product yet. You can mark it received once it's on the way.")
@@ -14219,7 +14221,7 @@ async def save_shipping_address(data: ShippingAddressSubmit, current_user: dict 
         campaign = await find_campaign_by_any_id(data.campaign_id)
         if campaign:
             data.campaign_id = campaign["id"]  # normalise for the shipment lookups below
-        if campaign and campaign.get("requires_shipment"):
+        if campaign and campaign_requires_shipment(campaign):
             is_party = current_user["id"] == campaign.get("business_id") or current_user["id"] in selected_creator_ids(campaign)
             if not is_party:
                 raise HTTPException(status_code=403, detail="Not a party to this deal")
@@ -14354,7 +14356,7 @@ async def get_shipping_address(campaign_id: Optional[str] = None, creator_id: Op
     out["creator_confirmed"] = bool(sh.get("delivery_address"))
     out["both_ready"] = out["brand_confirmed"] and out["creator_confirmed"]
     out["shipment_status"] = sh.get("status") or sh.get("courier_status")
-    out["requires_shipment"] = bool(campaign.get("requires_shipment"))
+    out["requires_shipment"] = bool(campaign_requires_shipment(campaign))
     return out
 
 # Withdrawal Routes
@@ -16936,6 +16938,7 @@ async def recover_missing_address_notifications(current_user: dict):
         **owner, "requires_shipment": True, "status": {"$in": ["active", "in_progress"]},
         "booking_status": {"$nin": ["pending_creator", "price_revision", "declined"]},
     }, {"_id": 0}).to_list(200)
+    campaigns = [c for c in campaigns if campaign_requires_shipment(c)]
     if not campaigns:
         return
     ids = [c["id"] for c in campaigns]
@@ -18939,6 +18942,8 @@ async def admin_shipping_requests(current_user: dict = Depends(require_cap("mana
 
     rows = []
     for c in campaigns:
+        if not campaign_requires_shipment(c):
+            continue
         cid = c.get("id")
         if not cid:
             continue  # legacy campaign without a UUID id — skip rather than 500
@@ -19152,7 +19157,7 @@ async def admin_list_deals(state: Optional[str] = None, current_user: dict = Dep
             "is_overdue": st["is_overdue"],
             "urgency": st["urgency"],
             "escrow": to_float(escrow.get("amount")), "escrow_status": escrow.get("status"),
-            "flagged": bool(cid in disputed_ids), "requires_shipment": bool(c.get("requires_shipment")),
+            "flagged": bool(cid in disputed_ids), "requires_shipment": campaign_requires_shipment(c),
         })
     # Surface overdue / due-soon deals at the top of the ops queue.
     rows.sort(key=lambda r: (0 if r["is_overdue"] else 1 if r["urgency"] == "due_soon" else 2))
