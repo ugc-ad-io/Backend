@@ -2458,10 +2458,13 @@ async def validate_action_card_payload(data: ChatActionCardCreate, current_user:
         await enforce_offer_price_floor(current_user, data.recipient_id, fields.get("modified_price"), "modified_price")
         existing_rounds = await db.chat_action_cards.count_documents({
             "thread_key": thread_key_for(current_user["id"], data.recipient_id),
-            "type": "counter_offer"
+            "type": "counter_offer",
+            # Each brief has its own negotiation allowance. Historical counters
+            # in this chat (including unlinked offers) must not consume it.
+            "deal_id": data.deal_id,
         })
         if existing_rounds >= 3:
-            raise HTTPException(status_code=400, detail="Counter offers are limited to 3 rounds.")
+            raise HTTPException(status_code=400, detail="Counter offers are limited to 3 rounds per brief.")
         fields["round"] = existing_rounds + 1
         fields.setdefault("expires_at", (datetime.now(timezone.utc) + timedelta(hours=48)).isoformat())
     elif data.type == "revision_request":
