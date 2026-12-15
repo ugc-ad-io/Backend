@@ -287,12 +287,15 @@ async def test_matching_existing_lead_is_linked_once_and_cannot_be_read_after_re
     assert (await lead(client)).status_code == 409
 
 
-async def test_rate_changes_apply_to_future_recharges_not_old_entries_or_retries(desk):
+async def test_rate_changes_apply_to_future_recharges_not_old_entries_or_retries(desk, monkeypatch):
     db, actor, client, users, _, _ = desk
     await brand(db)
     old = transaction('old')
     await sales.record_recharge(db, old)
     become(actor, users, 'root')
+    # Explicit event times avoid equal Windows clock ticks changing the test meaning.
+    rate_time = (datetime.fromisoformat(old['completed_at']) + timedelta(seconds=1)).isoformat()
+    monkeypatch.setattr(sales, 'now', lambda: rate_time)
     result = await client.put('/sales/settings', json={'commission_percent': 8, 'dormant_days': 30})
     assert result.status_code == 200
     await sales.record_recharge(db, old)
@@ -414,9 +417,44 @@ async def test_discounts_need_super_admin_and_reduce_platform_fee_only(desk):
     become(actor, users, 'root')
     assert (await client.post('/sales/discounts/' + requested['id'] + '/decision', json={'decision': 'approved'})).status_code == 200
     b = await db.users.find_one({'id': 'brand'})
+    assert sales.brand_fee_percent(b, 20) == 20
+    offer = await db.sales_discounts.find_one({'id': requested['id']})
+    await sales.redeem_discount_code(db, b, offer['discount_code'])
+    b = await db.users.find_one({'id': 'brand'})
     assert sales.brand_fee_percent(b, 20) == 18
     await sales.record_recharge(db, transaction())
     assert (await db.sales_commissions.find_one({}))['commission_amount'] == 500
+
+
+@pytest.mark.parametrize('requester', ['alice', 'manager'])
+async def test_discount_requests_reach_super_admin_and_survive_lead_removal(desk, requester):
+    db, actor, client, users, _, notify = desk
+    await brand(db)
+    item = await db.sales_leads.find_one({'brand_id': 'brand'})
+    become(actor, users, requester)
+    response = await client.post('/sales/leads/' + item['id'] + '/discounts', json={'percent': 10, 'reason': 'Client offer'})
+    assert response.status_code == 200
+    discount = response.json()
+    assert discount['brand_name'] == 'Acme'
+    assert notify.call_args.kwargs['link'] == '/dashboard/admin/sales?tab=approvals'
+    assert not (await db.users.find_one({'id': 'brand'})).get('sales_discount_percent')
+    become(actor, users, 'bob')
+    assert not (await client.get('/sales/workspace')).json()['discounts']
+    assert (await client.post('/sales/discounts/' + discount['id'] + '/decision', json={'decision': 'approved'})).status_code == 403
+    await db.sales_leads.delete_one({'id': item['id']})
+    for who in (requester, 'manager', 'root'):
+        become(actor, users, who)
+        assert discount['id'] in {row['id'] for row in (await client.get('/sales/workspace')).json()['discounts']}
+    become(actor, users, 'manager')
+    assert (await client.post('/sales/discounts/' + discount['id'] + '/decision', json={'decision': 'approved'})).status_code == 403
+    become(actor, users, 'root')
+    assert (await client.post('/sales/discounts/' + discount['id'] + '/decision', json={'decision': 'approved'})).status_code == 200
+    assert not (await db.users.find_one({'id': 'brand'})).get('sales_discount_percent')
+    approved = await db.sales_discounts.find_one({'id': discount['id']})
+    await sales.redeem_discount_code(db, await db.users.find_one({'id': 'brand'}), approved['discount_code'])
+    assert (await db.users.find_one({'id': 'brand'}))['sales_discount_percent'] == 10
+    assert await db.sales_alerts.count_documents({'user_id': requester, 'title': 'Discount approved'}) == 1
+    assert notify.call_args.kwargs['link'] == '/dashboard/admin/sales?tab=approvals'
 
 
 async def test_manager_resolves_disputes_across_sales_teams(desk):
@@ -450,12 +488,77 @@ async def test_targets_priority_review_and_asset_access(desk):
     item = await db.sales_leads.find_one({'brand_id': 'brand'})
     assert (await client.post('/sales/leads/' + item['id'] + '/priority-review')).status_code == 200
     assert (await db.users.find_one({'id': 'brand'}))['sales_priority_review']
-    assert (await client.post('/sales/assets', json={'title': 'Deck', 'kind': 'pitch_deck', 'url': 'https://example.com/deck.pdf'})).status_code == 403
+    assert (await client.post('/sales/assets', json={'title': 'Deck', 'kind': 'pitch_deck', 'url': 'https://example.com/deck.pdf'})).status_code == 200
     become(actor, users, 'manager')
     assert (await client.put('/sales/targets', json={'salesperson_id': 'alice', 'month': '2026-12', 'amount': 50000})).status_code == 200
     assert (await client.put('/sales/targets', json={'salesperson_id': 'outsider', 'month': '2026-12', 'amount': 50000})).status_code == 200
     assert (await client.post('/sales/assets', json={'title': 'Deck', 'kind': 'pitch_deck', 'url': 'https://example.com/deck.pdf'})).status_code == 200
     assert (await client.post('/sales/assets', json={'title': 'Bad', 'kind': 'pitch_deck', 'url': 'javascript:alert(1)'})).status_code == 422
+
+
+async def test_executive_uploads_shared_asset_but_only_managers_can_archive(desk):
+    from unittest.mock import Mock
+    db, actor, _, users, _, _ = desk
+    storage = Mock(return_value='https://example.com/uploaded-deck.pdf')
+    async def current():
+        return actor
+    app = FastAPI()
+    app.include_router(sales.make_sales_router(lambda: db, current, AsyncMock(), AsyncMock(), persist_file=storage))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        upload = await client.post('/sales/assets/upload', files={'file': ('deck.pdf', b'%PDF-1.4 test asset', 'application/pdf')})
+        assert upload.status_code == 200
+        assert storage.call_args.args[0] == b'%PDF-1.4 test asset'
+        response = await client.post('/sales/assets', json={'title': 'Executive deck', 'kind': 'pitch_deck', 'url': upload.json()['url']})
+        assert response.status_code == 200
+        asset = response.json()
+        assert asset['created_by'] == 'alice'
+        assert (await client.delete('/sales/assets/' + asset['id'])).status_code == 403
+        assert (await client.post('/sales/assets/upload', files={'file': ('bad.exe', b'bad', 'application/octet-stream')})).status_code == 400
+        for who in ('bob', 'manager', 'root'):
+            become(actor, users, who)
+            assert asset['id'] in {row['id'] for row in (await client.get('/sales/workspace')).json()['assets']}
+        actor.update(admin_role='finance')
+        assert (await client.post('/sales/assets', json={'title': 'Bad', 'kind': 'pitch_deck', 'content': 'No access'})).status_code == 403
+        assert (await client.post('/sales/assets/upload', files={'file': ('deck.pdf', b'bad', 'application/pdf')})).status_code == 403
+        become(actor, users, 'manager')
+        assert (await client.delete('/sales/assets/' + asset['id'])).status_code == 200
+        assert not (await client.get('/sales/workspace')).json()['assets']
+
+
+async def test_analytics_person_filter_applies_to_every_metric_without_widening_access(desk):
+    db, actor, client, users, _, _ = desk
+    await brand(db)
+    await brand(db, code='BOB', brand_id='bob-brand')
+    await lead(client, brand_name='Alice prospect', request_id='alice-prospect')
+    for tx in (transaction('alice-payment'), transaction('bob-payment', owner='bob-brand', amount=20000)):
+        await db.payment_transactions.insert_one(dict(tx))
+        await sales.record_recharge(db, tx)
+    become(actor, users, 'root')
+    all_people = (await client.get('/sales/analytics')).json()
+    assert len(all_people['leaderboard']) == 2
+    assert all_people['sales_commission_cost'] == 1500
+    for period in ('weekly', 'monthly', 'quarterly'):
+        result = (await client.get('/sales/analytics', params={'salesperson_id': 'alice', 'period': period})).json()
+        assert [row['salesperson_id'] for row in result['leaderboard']] == ['alice']
+        assert result['leaderboard'][0]['recharge_value'] == 10000
+        assert result['funnel']['submitted'] == 2
+        assert result['funnel']['first_recharge'] == 1
+        assert result['sources']['referral'] == {'leads': 1, 'converted': 1}
+        assert result['sources']['cold_outreach'] == {'leads': 1, 'converted': 0}
+        assert result['sales_commission_cost'] == 500
+        assert result['commission_cost_per_recharging_brand'] == 500
+    become(actor, users, 'manager')
+    result = (await client.get('/sales/analytics', params={'salesperson_id': 'bob'})).json()
+    assert [row['salesperson_id'] for row in result['leaderboard']] == ['bob']
+    assert result['leaderboard'][0]['recharge_value'] == 20000
+    assert result['funnel']['submitted'] == 1
+    assert 'sales_commission_cost' not in result
+    assert 'commission' not in result['leaderboard'][0]
+    empty = (await client.get('/sales/analytics', params={'salesperson_id': 'missing-person'})).json()
+    assert not empty['leaderboard']
+    assert not any(empty['funnel'].values())
+    become(actor, users, 'alice')
+    assert (await client.get('/sales/analytics', params={'salesperson_id': 'bob'})).status_code == 403
 
 
 async def test_commission_correction_is_append_only_and_retry_safe(desk):
@@ -522,10 +625,137 @@ async def test_password_signup_and_returning_google_login_keep_referral_ownershi
     # Referral codes supplied while logging into an existing account cannot steal it.
     await server.google_auth(server.GoogleAuthRequest(credential='valid', role=server.UserRole.BUSINESS, referral_code='BOB'))
     assert (await db.users.find_one({'id': row['id']}))['salesperson_id'] == 'alice'
-    # Non-referral signup stays unassigned; matching old leads is explicitly deferred.
+    # A signup with no matching lead stays unassigned.
     plain = await server.signup(server.SignupRequest(email='plain@acme.io', password='secret12', role=server.UserRole.BUSINESS,
         phone='9876543211', brand_name='Plain'))
     assert not (await db.users.find_one({'id': plain['user_id']})).get('salesperson_id')
+
+
+@pytest.mark.parametrize('requester', ['alice', 'manager'])
+@pytest.mark.parametrize('decision', ['approved', 'rejected'])
+@pytest.mark.parametrize('signup_first', [False, True])
+async def test_prospect_discount_before_signup(desk, requester, decision, signup_first):
+    db, actor, client, users, _, _ = desk
+    become(actor, users, requester)
+    item = (await lead(client)).json()['lead']
+    response = await client.post('/sales/leads/' + item['id'] + '/discounts', json={'percent': 10, 'reason': 'Prospect pitch'})
+    assert response.status_code == 200
+    offer = response.json()
+    assert offer['brand_id'] is None
+    assert (await client.post('/sales/leads/' + item['id'] + '/priority-review')).status_code == 400
+    assert (await client.post('/sales/discounts/' + offer['id'] + '/decision', json={'decision': 'approved'})).status_code == 403
+    if requester == 'manager':
+        await db.users.update_one({'id': 'manager'}, {'$set': {'sales_referral_code': 'MANAGER'}})
+    code = 'ALICE' if requester == 'alice' else 'MANAGER'
+    if signup_first:
+        await brand(db, code=code)
+    become(actor, users, 'root')
+    assert (await client.post('/sales/discounts/' + offer['id'] + '/decision', json={'decision': decision})).status_code == 200
+    if not signup_first:
+        await brand(db, code=code)
+    saved = await db.users.find_one({'id': 'brand'})
+    assert saved.get('sales_discount_percent', 0) == 0
+    if decision == 'approved':
+        approved = await db.sales_discounts.find_one({'id': offer['id']})
+        actor.clear(); actor.update(saved)
+        assert (await client.post('/sales/brand-discount', json={'code': approved['discount_code'].lower()})).status_code == 200
+        assert (await client.get('/sales/brand-discount')).json()['discount_percent'] == 10
+    assert (await db.sales_discounts.find_one({'id': offer['id']}))['brand_id'] == 'brand'
+    # Repeated linking does not create another offer or alter commissions.
+    await sales.link_referral_brand(db, saved)
+    assert await db.sales_discounts.count_documents({}) == 1
+    await sales.record_recharge(db, transaction())
+    assert (await db.sales_commissions.find_one({}))['commission_amount'] == 500
+
+
+async def test_prospect_offer_signup_before_approval_and_unrelated_referral(desk):
+    db, actor, client, users, _, _ = desk
+    item = (await lead(client)).json()['lead']
+    offer = (await client.post('/sales/leads/' + item['id'] + '/discounts', json={'percent': 15, 'reason': 'Pitch'})).json()
+    await brand(db, code='BOB', brand_id='unrelated')
+    become(actor, users, 'root')
+    assert (await client.post('/sales/discounts/' + offer['id'] + '/decision', json={'decision': 'approved'})).status_code == 200
+    assert not (await db.users.find_one({'id': 'unrelated'})).get('sales_discount_percent')
+    await brand(db)
+    assert not (await db.users.find_one({'id': 'brand'})).get('sales_discount_percent')
+    offer = await db.sales_discounts.find_one({'id': offer['id']})
+    with pytest.raises(HTTPException):
+        await sales.redeem_discount_code(db, await db.users.find_one({'id': 'unrelated'}), offer['discount_code'])
+    await sales.redeem_discount_code(db, await db.users.find_one({'id': 'brand'}), offer['discount_code'])
+    assert (await db.users.find_one({'id': 'brand'}))['sales_discount_percent'] == 15
+    become(actor, users, 'alice')
+    next_offer = (await client.post('/sales/leads/' + item['id'] + '/discounts', json={'percent': 20, 'reason': 'New offer'})).json()
+    become(actor, users, 'root')
+    assert (await client.post('/sales/discounts/' + next_offer['id'] + '/decision', json={'decision': 'approved'})).status_code == 200
+    next_offer = await db.sales_discounts.find_one({'id': next_offer['id']})
+    await sales.redeem_discount_code(db, await db.users.find_one({'id': 'brand'}), next_offer['discount_code'])
+    await sales.redeem_discount_code(db, await db.users.find_one({'id': 'brand'}), offer['discount_code'])
+    await sales.link_referral_brand(db, await db.users.find_one({'id': 'brand'}))
+    assert (await db.users.find_one({'id': 'brand'}))['sales_discount_percent'] == 20
+
+
+async def test_legacy_approved_codes_are_backfilled_once_and_no_staff_can_redeem(desk):
+    db, actor, client, users, _, _ = desk
+    item = (await lead(client)).json()['lead']
+    await db.sales_discounts.insert_one({'id': 'legacy', 'lead_id': item['id'], 'salesperson_id': 'alice',
+        'requested_by': 'alice', 'percent': 21, 'status': 'approved', 'decided_by': 'root', 'created_at': sales.now()})
+    first = (await client.get('/sales/workspace')).json()['discounts'][0]
+    second = (await client.get('/sales/workspace')).json()['discounts'][0]
+    assert first['discount_code'] == second['discount_code']
+    assert first['discount_code'].startswith('UGCD')
+    assert (await client.post('/sales/brand-discount', json={'code': first['discount_code']})).status_code == 403
+    assert (await client.get('/sales/brand-discount')).status_code == 403
+    await brand(db, code='BOB', brand_id='wrong')
+    await db.users.update_one({'id': 'wrong'}, {'$set': {'email': 'wrong@acme.io'}})
+    actor.clear(); actor.update(await db.users.find_one({'id': 'wrong'}))
+    # Same phone is insufficient when the approved prospect has an email.
+    assert (await client.post('/sales/brand-discount', json={'code': first['discount_code']})).status_code == 400
+    assert (await client.post('/sales/brand-discount', json={'code': 'INVALID'})).status_code == 400
+    assert not (await db.users.find_one({'id': 'wrong'})).get('sales_discount_percent')
+
+
+async def test_new_prospect_discount_is_not_bound_to_a_shared_email_domain(desk):
+    db, actor, client, users, _, _ = desk
+    item = (await lead(client, phone='')).json()['lead']
+    offer = (await client.post('/sales/leads/' + item['id'] + '/discounts', json={'percent': 21, 'reason': 'Pitch'})).json()
+    become(actor, users, 'root')
+    approval = (await client.post('/sales/discounts/' + offer['id'] + '/decision', json={'decision': 'approved'})).json()
+    unrelated = {'id': 'colleague', 'role': 'business', 'email': 'colleague@acme.io', 'created_at': sales.now(),
+        **await sales.referral_fields(db, 'ALICE', 'business')}
+    await db.users.insert_one(unrelated)
+    await sales.link_referral_brand(db, unrelated)
+    assert (await db.sales_discounts.find_one({'id': offer['id']})).get('brand_id') is None
+    with pytest.raises(HTTPException):
+        await sales.redeem_discount_code(db, unrelated, approval['discount_code'])
+    intended = {'id': 'intended', 'role': 'business', 'email': 'owner@acme.io'}
+    fields = await sales.referral_fields(db, approval['discount_code'], 'business', intended)
+    assert fields['salesperson_id'] == 'alice'
+
+
+async def test_analytics_combines_date_source_person_and_inclusive_indian_dates(desk):
+    db, actor, client, users, _, _ = desk
+    for uid, source, stamp, amount in [('alice', 'referral', '2026-12-13T18:30:00+00:00', 100), ('bob', 'event', '2026-12-14T18:29:59+00:00', 200), ('alice', 'event', '2026-12-14T18:30:00+00:00', 300)]:
+        key = uid + str(amount)
+        await db.sales_leads.insert_one({'id': key, 'brand_id': key, 'brand_name': key, 'salesperson_id': uid, 'source': source, 'status': 'submitted', 'created_at': stamp})
+        await db.sales_commissions.insert_one({'id': key, 'brand_id': key, 'salesperson_id': uid, 'kind': 'commission', 'recharge_value': amount, 'recharge_amount': amount, 'commission_amount': amount * .05, 'created_at': stamp})
+    become(actor, users, 'root')
+    query = {'period': 'custom', 'from_date': '2026-12-14', 'to_date': '2026-12-14'}
+    result = (await client.get('/sales/analytics', params=query)).json()
+    assert sum(row['recharge_value'] for row in result['leaderboard']) == 300
+    assert result['funnel']['submitted'] == 2
+    assert result['sales_commission_cost'] == 15
+    filtered = (await client.get('/sales/analytics', params={**query, 'source': 'referral', 'salesperson_id': 'alice'})).json()
+    assert filtered['leaderboard'][0]['recharge_value'] == 100
+    assert filtered['funnel']['submitted'] == 1
+    assert set(filtered['sources']) == {'referral'}
+    assert filtered['sales_commission_cost'] == 5
+    all_time = (await client.get('/sales/analytics', params={'period': 'all_time'})).json()
+    assert all_time['funnel']['submitted'] == 3
+    assert sum(row['recharge_value'] for row in all_time['leaderboard']) == 600
+    for dates in [{'from_date': 'bad', 'to_date': '2026-12-14'}, {'from_date': '2026-12-15', 'to_date': '2026-12-14'}, {}]:
+        assert (await client.get('/sales/analytics', params={'period': 'custom', **dates})).status_code == 400
+    become(actor, users, 'manager')
+    assert 'sales_commission_cost' not in (await client.get('/sales/analytics', params=query)).json()
 
 
 async def test_referral_contact_person_is_created_and_refreshes_from_profile(desk):

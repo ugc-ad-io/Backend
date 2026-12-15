@@ -2459,10 +2459,13 @@ async def validate_action_card_payload(data: ChatActionCardCreate, current_user:
         await enforce_offer_price_floor(current_user, data.recipient_id, fields.get("modified_price"), "modified_price")
         existing_rounds = await db.chat_action_cards.count_documents({
             "thread_key": thread_key_for(current_user["id"], data.recipient_id),
-            "type": "counter_offer"
+            "type": "counter_offer",
+            # Each brief has its own negotiation allowance. Historical counters
+            # in this chat (including unlinked offers) must not consume it.
+            "deal_id": data.deal_id,
         })
         if existing_rounds >= 3:
-            raise HTTPException(status_code=400, detail="Counter offers are limited to 3 rounds.")
+            raise HTTPException(status_code=400, detail="Counter offers are limited to 3 rounds per brief.")
         fields["round"] = existing_rounds + 1
         fields.setdefault("expires_at", (datetime.now(timezone.utc) + timedelta(hours=48)).isoformat())
     elif data.type == "revision_request":
@@ -3730,7 +3733,6 @@ def private_offer_context(campaign: dict, cards: list) -> dict:
             "proposed_amount": parse_money((latest.get("fields") or {}).get("modified_price")) or campaign.get("proposed_amount") or campaign.get("total_budget") or campaign.get("budget_max"),
             "card": latest if latest.get("status") in ("open", "pending") else None}
 
-
 async def private_offer_for_campaign(campaign: dict) -> dict:
     if campaign.get("visibility") != PRIVATE_VISIBILITY:
         return {}
@@ -4029,7 +4031,7 @@ async def signup(data: SignupRequest):
         user_doc["level"] = cf.DEFAULT_CREATOR_LEVEL
         user_doc["handle_locked"] = False
 
-    user_doc.update(await sales.referral_fields(db, data.referral_code, data.role))
+    user_doc.update(await sales.referral_fields(db, data.referral_code, data.role, user_doc))
     await db.users.insert_one(user_doc)
     await sales.link_referral_brand(db, user_doc)
     token = create_token(user_id, data.email, data.role)
@@ -4214,7 +4216,7 @@ async def google_auth(data: GoogleAuthRequest, totp_token: Optional[str] = None)
             user_doc["level"] = cf.DEFAULT_CREATOR_LEVEL
             user_doc["handle_locked"] = False
 
-        user_doc.update(await sales.referral_fields(db, data.referral_code, role))
+        user_doc.update(await sales.referral_fields(db, data.referral_code, role, user_doc))
         await db.users.insert_one(user_doc)
         await sales.link_referral_brand(db, user_doc)
         user = user_doc
@@ -4422,7 +4424,7 @@ async def apple_auth(data: AppleAuthRequest, totp_token: Optional[str] = None):
             user_doc["level"] = cf.DEFAULT_CREATOR_LEVEL
             user_doc["handle_locked"] = False
 
-        user_doc.update(await sales.referral_fields(db, data.referral_code, role))
+        user_doc.update(await sales.referral_fields(db, data.referral_code, role, user_doc))
         await db.users.insert_one(user_doc)
         await sales.link_referral_brand(db, user_doc)
         user = user_doc
@@ -13650,8 +13652,9 @@ async def quote_deal_shipping(deal_id: str, data: ShipLabelRequest, current_user
     campaign, creator_id = await get_brand_deal_context(deal_id, current_user)
     if not creator_id or creator_id not in selected_creator_ids(campaign):
         raise HTTPException(400, "Select a creator before requesting shipping")
-    if not campaign.get("requires_shipment") or campaign.get("product_type") in {"digital", "service", "other"}:
+    if not campaign_requires_shipment(campaign):
         raise HTTPException(400, "This deal does not require shipping")
+    await require_shipping_unlocked(campaign)
     if campaign.get("status") in {"rejected", "cancelled", "banned", "paused", "completed"}:
         raise HTTPException(400, "This campaign is closed for shipping")
     dims = data.dimensions.dict() if data.dimensions else {}
@@ -13664,7 +13667,7 @@ async def quote_deal_shipping(deal_id: str, data: ShipLabelRequest, current_user
     # using the configured token without enabling the live booking helpers.
     token = (os.environ.get("DELHIVERY_API_TOKEN") or "").strip()
     if not token:
-        raise HTTPException(503, "Shipping estimate unavailable: no Delhivery API key is configured. Demo shipping can continue without it.")
+        raise HTTPException(503, "Shipping estimate unavailable: no Delhivery API key is configured. Please contact support before confirming shipment.")
     if not re.fullmatch(r"\d{6}", str(data.pickup_address.pincode)) or not re.fullmatch(r"\d{6}", str(delivery.get("pincode"))):
         raise HTTPException(422, "Valid pickup and delivery pincodes are required for a shipping quote")
     try:
@@ -13677,7 +13680,7 @@ async def quote_deal_shipping(deal_id: str, data: ShipLabelRequest, current_user
     except HTTPException:
         raise
     except Exception:
-        raise HTTPException(502, "Could not fetch the Delhivery estimate. Demo shipping can continue without it.")
+        raise HTTPException(502, "Could not fetch the Delhivery estimate. Please retry before confirming shipment.")
     from shipping_payments import store_quote
     return await store_quote(db, campaign, creator_id,
         {"description": data.description, "weight": data.weight, "dimensions": dims},
