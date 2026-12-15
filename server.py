@@ -3105,11 +3105,7 @@ async def find_shipment(campaign_id: str, creator_id: Optional[str]) -> Optional
 
 
 async def find_shipment_with_brand_details(campaign_id: str, creator_id: Optional[str]) -> dict:
-    """find_shipment, plus the brand's pickup address and product taken from another
-    creator's shipment on the same brief when this creator's has none. On a
-    multi-creator brief the brand ships the same product from the same pickup to every
-    creator, but its "Ship product" form fills in only one creator's shipment, so the
-    others stayed stuck on "Both parties must confirm their shipping addresses first"."""
+    """Reuse product details from this brief; confirm pickup per creator."""
     sh = dict(await find_shipment(campaign_id, creator_id) or {})
     product = sh.get("product") or {}
     has_product = bool(product.get("description") and product.get("weight"))
@@ -3120,8 +3116,8 @@ async def find_shipment_with_brand_details(campaign_id: str, creator_id: Optiona
          "product.description": {"$nin": [None, ""]}, "product.weight": {"$gt": 0}},
         {"_id": 0, "pickup_address": 1, "product": 1, "product_summary": 1})
     if sibling:
-        if not sh.get("pickup_address"):
-            sh["pickup_address"] = sibling["pickup_address"]
+        # Another creator's pickup is only a suggestion, never confirmation
+        # for this shipment. The brand must explicitly confirm each pickup.
         if not has_product:
             sh["product"] = sibling["product"]
             sh["product_summary"] = sh.get("product_summary") or sibling.get("product_summary")
@@ -14317,9 +14313,15 @@ async def save_shipping_address(data: ShippingAddressSubmit, current_user: dict 
         campaign = await find_campaign_by_any_id(data.campaign_id)
         if not campaign:
             raise HTTPException(status_code=404, detail='Campaign not found')
-        if current_user['id'] != campaign.get('business_id') and current_user['id'] not in selected_creator_ids(campaign):
+        if _brand_ws_id(current_user) != campaign.get('business_id') and current_user['id'] not in selected_creator_ids(campaign):
             raise HTTPException(status_code=403, detail='Not a party to this deal')
         await require_shipping_unlocked(campaign)
+        if data.creator_id and current_user.get("role") != UserRole.CREATOR and data.creator_id not in selected_creator_ids(campaign):
+            raise HTTPException(status_code=400, detail="Creator is not selected for this campaign")
+        address_creator_id = resolve_shipment_creator_id(campaign, current_user, data.creator_id)
+        address_shipment = await find_shipment(campaign["id"], address_creator_id) or {}
+        if address_shipment.get("label_url") or address_shipment.get("tracking_number") or address_shipment.get("status") in ["shipped", "in_transit", "delivered", "received"]:
+            raise HTTPException(status_code=400, detail="The shipping label is already booked. Contact support to change the address.")
     address = {
         "full_name": data.full_name, "phone": data.phone,
         "line1": data.line1, "line2": data.line2 or "",
@@ -14335,7 +14337,7 @@ async def save_shipping_address(data: ShippingAddressSubmit, current_user: dict 
         if campaign:
             data.campaign_id = campaign["id"]  # normalise for the shipment lookups below
         if campaign and campaign_requires_shipment(campaign):
-            is_party = current_user["id"] == campaign.get("business_id") or current_user["id"] in selected_creator_ids(campaign)
+            is_party = _brand_ws_id(current_user) == campaign.get("business_id") or current_user["id"] in selected_creator_ids(campaign)
             if not is_party:
                 raise HTTPException(status_code=403, detail="Not a party to this deal")
             # Which hired creator's delivery this is about: the creator confirming
@@ -14350,8 +14352,19 @@ async def save_shipping_address(data: ShippingAddressSubmit, current_user: dict 
             # form and stored on the shipment — NOT on their profile.
             brand_addr = sh.get("pickup_address")
             in_flight = (sh.get("status") or sh.get("courier_status")) in ["shipped", "in_transit", "delivered", "received"]
-            both_ready = bool(brand_addr and creator_addr)
+            is_brand = _brand_ws_id(current_user) == campaign.get("business_id")
+            if is_brand:
+                brand_addr = address
+            delivery_addr = address if current_user["id"] == target_creator_id else sh.get("delivery_address")
+            both_ready = bool(brand_addr and delivery_addr)
             match = await shipment_match_filter(data.campaign_id, target_creator_id)
+            if is_brand:
+                await db.shipments.update_one(match, {
+                    "$set": {"pickup_address": address, "creator_id": target_creator_id, "updated_at": now_iso()},
+                    "$setOnInsert": {"id": str(uuid.uuid4()), "campaign_id": data.campaign_id,
+                                     "business_id": campaign.get("business_id"),
+                                     "status": "awaiting_creator_address", "created_at": now_iso()},
+                }, upsert=True)
 
             # The creator may confirm their address AFTER the brand already requested
             # the shipment — in which case the shipment was stored with an empty
@@ -14381,7 +14394,7 @@ async def save_shipping_address(data: ShippingAddressSubmit, current_user: dict 
                     upsert=True,
                 )
 
-            if both_ready and not in_flight:
+            if both_ready and not in_flight and sh.get("requested_at"):
                 await db.shipments.update_one(
                     match,
                     {"$set": {"status": "awaiting_dispatch", "courier_status": "awaiting_dispatch",
@@ -14396,7 +14409,7 @@ async def save_shipping_address(data: ShippingAddressSubmit, current_user: dict 
                 await insert_deal_system_message(campaign, "Both shipping addresses received. The platform team will dispatch the product shortly.", creator_id=target_creator_id)
 
     generated = None
-    if data.campaign_id and campaign and both_ready and not in_flight:
+    if data.campaign_id and campaign and both_ready and not in_flight and sh.get("requested_at"):
         generated = await auto_generate_shipping_label(campaign, target_creator_id)
     return {"message": "Address saved", "address": address, "both_ready": both_ready, **(generated or {})}
 
@@ -14460,6 +14473,19 @@ async def get_shipping_address(campaign_id: Optional[str] = None, creator_id: Op
     sh = await find_shipment(campaign["id"], target_creator_id) or {}
 
     out["my_role"] = "brand" if _brand_ws_id(current_user) == campaign.get("business_id") else "creator"
+    # Show this shipment's confirmed address even if the account changed later.
+    own_address = sh.get("pickup_address") if out["my_role"] == "brand" else sh.get("delivery_address")
+    if own_address:
+        out["address"] = own_address
+    elif out["my_role"] == "brand" and not my_address:
+        # Older shipment forms did not save the pickup on the brand's profile.
+        # Offer that pickup as a choice, without confirming it for this creator.
+        previous = await db.shipments.find_one(
+            {"campaign_id": campaign["id"], "pickup_address.line1": {"$nin": [None, ""]}},
+            {"_id": 0, "pickup_address": 1},
+        )
+        if previous:
+            out["address"] = previous.get("pickup_address")
     # The brand submits their pickup address through the "Ship Product" form
     # (/deals/{id}/request-shipment), which stores it on the SHIPMENT — not on their
     # profile. So that's the source of truth for "the brand has given their details".
@@ -14469,6 +14495,7 @@ async def get_shipping_address(campaign_id: Optional[str] = None, creator_id: Op
     out["creator_confirmed"] = bool(sh.get("delivery_address"))
     out["both_ready"] = out["brand_confirmed"] and out["creator_confirmed"]
     out["shipment_status"] = sh.get("status") or sh.get("courier_status")
+    out["address_locked"] = bool(sh.get("label_url") or sh.get("tracking_number"))
     out["requires_shipment"] = bool(campaign_requires_shipment(campaign))
     return out
 
