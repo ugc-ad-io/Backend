@@ -3745,11 +3745,41 @@ async def private_invitation_pending(campaign: dict) -> bool:
     return bool((await private_offer_for_campaign(campaign)).get("pending"))
 
 
+async def shipping_is_unlocked(campaign: dict) -> bool:
+    """Shipping starts only after the parties agree to the deal."""
+    if not campaign_requires_shipment(campaign):
+        return False
+    if campaign.get('status') in ('draft', 'pending_approval', 'rejected', 'cancelled', 'banned', 'paused'):
+        return False
+    booking = campaign.get('booking_status')
+    if booking in ('pending_creator', 'price_revision', 'declined'):
+        return False
+    if await private_invitation_pending(campaign):
+        return False
+    if campaign.get('visibility') == PRIVATE_VISIBILITY:
+        if booking == 'accepted' or campaign.get('counter_accepted') or campaign.get('offer_accepted_at'):
+            return True
+        # A reserved budget or preselected creator is not evidence of acceptance.
+        return bool(await db.chat_action_cards.find_one({
+            '$or': [{'deal_id': campaign.get('id')}, {'deal_id': make_deal_id(campaign)},
+                    {'deal_campaign_id': campaign.get('id')}],
+            'type': {'$in': ['private_invitation', 'counter_offer']},
+            'status': {'$in': ['accept', 'accepted']},
+        }, {'_id': 0, 'id': 1}))
+    return bool(selected_creator_ids(campaign))
+
+
+async def require_shipping_unlocked(campaign: dict):
+    if not await shipping_is_unlocked(campaign):
+        raise HTTPException(status_code=409, detail='Accept the deal terms before arranging shipment or confirming a delivery address.')
+
+
 async def build_deal_response(context: dict, viewer: dict) -> dict:
     campaign = context['campaign']
     creator = context['creator']
     brand = context['brand']
     campaign = await with_creator_deadline(campaign, creator['id'])
+    can_use_shipping = await shipping_is_unlocked(campaign)
     normalized_shipment = normalize_shipment(campaign, context['shipment'])
     normalized_receipt = normalize_receipt(context['shipment'], context['receipt'])
     private_offer = await private_offer_for_campaign(campaign)
@@ -3880,7 +3910,7 @@ async def build_deal_response(context: dict, viewer: dict) -> dict:
         or normalized_shipment.get('courier_status')
         or normalized_shipment.get('required')
     )
-    can_mark_received = campaign_requires_shipment(campaign) and viewer.get('role') == UserRole.CREATOR and _has_shipment_record and normalized_shipment.get('courier_status') in ['delivered', 'shipped', 'in_transit'] and not normalized_receipt.get('received_at')
+    can_mark_received = can_use_shipping and viewer.get('role') == UserRole.CREATOR and _has_shipment_record and normalized_shipment.get('courier_status') in ['delivered', 'shipped', 'in_transit'] and not normalized_receipt.get('received_at')
     can_submit_content = viewer.get('role') == UserRole.CREATOR and creator['id'] == viewer['id'] and state['active_party'] == 'creator' and state['current_state'] in [
         "Received - Content in Progress",
         "Revision Requested",
@@ -3930,6 +3960,7 @@ async def build_deal_response(context: dict, viewer: dict) -> dict:
         "unread_count": unread_count,
         "can_submit_content": can_submit_content,
         "edit_flow": edit_flow,
+        "can_use_shipping": can_use_shipping,
         "can_mark_received": can_mark_received,
         "can_raise_dispute": viewer.get('role') in [UserRole.CREATOR, UserRole.BUSINESS],
         "can_report_damage": viewer.get('role') == UserRole.CREATOR and product_has_arrived(campaign, context.get('shipment'), context.get('receipt')) and not normalized_receipt.get('items_damaged')
@@ -9529,6 +9560,8 @@ async def activate_deal_from_card(card: dict) -> Optional[dict]:
         if campaign.get("selected_creator") == creator["id"] and existing_escrow:
             # A private brief has its creator and reserved budget from the day it is posted, so
             # accepting it lands here. The address request must still go out (once per creator).
+            await db.campaigns.update_one({'id': campaign['id']}, {'$set': {'offer_accepted_at': now}})
+            campaign['offer_accepted_at'] = now
             await notify_confirm_delivery_address(campaign, creator["id"])
             return campaign
         if campaign.get("business_id") != brand["id"]:
@@ -9596,6 +9629,7 @@ async def activate_deal_from_card(card: dict) -> Optional[dict]:
             "status": CampaignStatus.IN_PROGRESS,
             "escrow_id": escrow_id,
             "work_started_at": now,
+            "offer_accepted_at": now,
             "updated_at": now,
         }}
     )
@@ -12137,6 +12171,7 @@ async def submit_deal_receipt(deal_id: str, data: DealReceiptSubmit, current_use
     if current_user['id'] not in selected_creator_ids(campaign):
         raise HTTPException(status_code=403, detail="Not authorized")
 
+    await require_shipping_unlocked(campaign)
     # A receipt can only be confirmed once the brand has actually shipped the
     # product. Without this guard the creator could "Mark Received" before any
     # shipment exists (PRD shipping flow).
@@ -13265,6 +13300,9 @@ async def notify_confirm_delivery_address(campaign: dict, creator_id: Optional[s
     by email, so the UGC.ad team can schedule the delivery. Once per creator per brief."""
     if not creator_id or not campaign or not campaign_requires_shipment(campaign):
         return
+    campaign = await db.campaigns.find_one({'id': campaign['id']}, {'_id': 0}) or campaign
+    if not await shipping_is_unlocked(campaign):
+        return
     shipment = (await find_shipment(campaign["id"], creator_id) or {}) if in_app_only else {}
     link = f"/my-deals?campaign={campaign['id']}"
     if not shipment.get("delivery_address") and not await db.in_app_notifications.find_one({"user_id": creator_id, "link": link, "category": "delivery_address"}):
@@ -13471,6 +13509,7 @@ async def create_shipping_label(deal_id: str, data: ShipLabelRequest, current_us
         raise HTTPException(status_code=400, detail="This campaign is closed and cannot request shipment")
     if not campaign_requires_shipment(campaign):
         raise HTTPException(status_code=400, detail="This deal does not require a shipment")
+    await require_shipping_unlocked(campaign)
 
     creator = await db.users.find_one({"id": creator_id}, {"_id": 0}) or {}
     # The creator's delivery address is NOT the brand's concern — don't block the brand on it.
@@ -13607,6 +13646,7 @@ async def request_shipment(deal_id: str, data: ShipLabelRequest, current_user: d
         raise HTTPException(status_code=400, detail="This campaign is closed and cannot request shipment")
     if not campaign_requires_shipment(campaign):
         raise HTTPException(status_code=400, detail="This deal does not require a shipment")
+    await require_shipping_unlocked(campaign)
 
     creator = await db.users.find_one({"id": creator_id}, {"_id": 0}) or {}
     creator_confirmed = bool((await find_shipment(campaign["id"], creator_id) or {}).get("delivery_address"))
@@ -14047,6 +14087,7 @@ async def update_shipment(data: ShipmentUpdate, current_user: dict = Depends(get
     if campaign.get('status') in ['rejected', 'cancelled', 'banned'] or campaign.get('booking_status') == 'declined':
         raise HTTPException(status_code=409, detail="Shipping is unavailable for a rejected or closed brief")
 
+    await require_shipping_unlocked(campaign)
     creator_id = resolve_shipment_creator_id(campaign, current_user, data.creator_id)
     shipment_doc = {
         "campaign_id": data.campaign_id,
@@ -14097,6 +14138,7 @@ async def receive_shipment(data: ShipmentReceive, current_user: dict = Depends(g
     if not campaign or current_user['id'] not in selected_creator_ids(campaign):
         raise HTTPException(status_code=403, detail="Not authorized")
 
+    await require_shipping_unlocked(campaign)
     # A creator only ever acts on their own shipment — never trust a client-supplied id here.
     creator_id = current_user['id']
     if campaign_requires_shipment(campaign):
@@ -14210,6 +14252,13 @@ async def save_shipping_address(data: ShippingAddressSubmit, current_user: dict 
     Stored on the user's profile.address - the admin shipping queue reads it from there.
     When both parties' addresses are present, the deal is flagged ready-to-dispatch
     and the ops team is notified to print a label and ship it."""
+    if data.campaign_id:
+        campaign = await find_campaign_by_any_id(data.campaign_id)
+        if not campaign:
+            raise HTTPException(status_code=404, detail='Campaign not found')
+        if current_user['id'] != campaign.get('business_id') and current_user['id'] not in selected_creator_ids(campaign):
+            raise HTTPException(status_code=403, detail='Not a party to this deal')
+        await require_shipping_unlocked(campaign)
     address = {
         "full_name": data.full_name, "phone": data.phone,
         "line1": data.line1, "line2": data.line2 or "",
@@ -18945,7 +18994,7 @@ async def admin_shipping_requests(current_user: dict = Depends(require_cap("mana
 
     rows = []
     for c in campaigns:
-        if not campaign_requires_shipment(c):
+        if not await shipping_is_unlocked(c):
             continue
         cid = c.get("id")
         if not cid:
