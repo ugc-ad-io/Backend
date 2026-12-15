@@ -6091,6 +6091,7 @@ async def update_business_settings_profile(
             "profile.logo": profile_data.get("logo_url", ""),
             "profile.website": profile_data.get("website_url", ""),
             "contact_person": profile_data["contact_person"],
+            "profile.contact_person": profile_data["contact_person"],
             "phone_number": profile_data.get("phone_number", ""),
             "updated_at": now
         }}
@@ -6808,6 +6809,8 @@ async def update_business_profile(data: BusinessProfileUpdate, current_user: dic
     if not was_approved:
         set_fields["submitted_at"] = set_fields["updated_at"]
         set_fields.update(_resubmission_fields(current_user, set_fields["updated_at"]))
+    if profile_data.get("contact_person"):
+        set_fields["contact_person"] = profile_data["contact_person"].strip()
     # The brand's name becomes their display name (replaces any auto handle).
     brand_display = str(
         profile_data.get("business_name")

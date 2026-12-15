@@ -580,7 +580,7 @@ async def test_password_signup_and_returning_google_login_keep_referral_ownershi
     # Referral codes supplied while logging into an existing account cannot steal it.
     await server.google_auth(server.GoogleAuthRequest(credential='valid', role=server.UserRole.BUSINESS, referral_code='BOB'))
     assert (await db.users.find_one({'id': row['id']}))['salesperson_id'] == 'alice'
-    # Non-referral signup stays unassigned; matching old leads is explicitly deferred.
+    # A signup with no matching lead stays unassigned.
     plain = await server.signup(server.SignupRequest(email='plain@acme.io', password='secret12', role=server.UserRole.BUSINESS,
         phone='9876543211', brand_name='Plain'))
     assert not (await db.users.find_one({'id': plain['user_id']})).get('salesperson_id')
@@ -872,3 +872,120 @@ async def test_failed_recharge_does_not_restart_email_timer(desk):
     await sales.sweep_sales(db, router.sales_alert, send)
     send.assert_awaited_once()
     assert 'Recharge follow-up due' in send.call_args.args[1]
+
+
+async def test_matched_lead_uses_brand_identity_and_settings_contact(desk):
+    db, _, client, _, _, _ = desk
+    await lead(client, brand_name='Karan11')
+    row = await brand(db)
+    await db.users.update_one({'id': row['id']}, {'$set': {
+        'nickname': 'Random92', 'contact_person': 'Priya Shah', 'profile.business_name': 'Actual Brand'}})
+    item = (await client.get('/sales/workspace')).json()['leads'][0]
+    assert not item['id'].startswith('referral:')
+    assert item['brand_name'] == 'Actual Brand'
+    assert item['contact_person'] == 'Priya Shah'
+    await db.users.update_one({'id': row['id']}, {'$set': {'contact_person': 'Updated Contact'}})
+    item = (await client.get('/sales/workspace')).json()['leads'][0]
+    assert item['contact_person'] == 'Updated Contact'
+
+
+async def test_referral_does_not_use_random_account_name_as_brand_or_contact(desk):
+    db, _, client, _, _, _ = desk
+    row = {'id': 'no-profile', 'role': 'business', 'email': 'new-brand@example.com',
+        'created_at': sales.now(), 'nickname': 'Karan11', 'full_name': 'Random Name',
+        **await sales.referral_fields(db, 'ALICE', 'business')}
+    await db.users.insert_one(dict(row))
+    await sales.link_referral_brand(db, row)
+    item = (await client.get('/sales/workspace')).json()['leads'][0]
+    assert item['brand_name'] == 'Brand name pending'
+    assert not item.get('contact_person')
+
+
+async def test_signup_without_referral_links_exact_email_to_existing_pipeline_lead(desk):
+    db, _, client, _, _, _ = desk
+    existing = (await lead(client, email='Sales@Gmail.com', brand_name='Prospect Brand')).json()['lead']
+    row = {'id': 'email-signup', 'role': 'business', 'email': 'sales@gmail.com', 'nickname': 'Random11',
+        'created_at': sales.now(), 'approval_status': 'pending'}
+    await db.users.insert_one(dict(row))
+    await sales.link_referral_brand(db, row)
+    item = (await client.get('/sales/workspace')).json()['leads'][0]
+    assert item['id'] == existing['id']
+    assert item['brand_id'] == row['id']
+    assert item['status'] == 'signed_up'
+    assert item['brand_name'] == 'Prospect Brand'
+    assert await db.sales_leads.count_documents({}) == 1
+    owner = await db.users.find_one({'id': row['id']})
+    assert owner['salesperson_id'] == 'alice'
+    assert owner['sales_attribution_source'] == 'lead_email'
+    await db.users.update_one({'id': row['id']}, {'$set': {'profile': {
+        'business_name': 'Actual Brand', 'contact_person': 'Actual Contact', 'website': 'https://actual.example',
+        'phone': '+91 9999999999', 'industry_category': 'Games'}, 'approval_status': 'approved'}})
+    item = (await client.get('/sales/workspace')).json()['leads'][0]
+    assert item['status'] == 'approved'
+    assert item['brand_name'] == 'Actual Brand'
+    assert item['contact_person'] == 'Actual Contact'
+    assert item['website'] == 'https://actual.example'
+    assert item['industry'] == 'Games'
+    assert item['phone'] == '+91 9999999999'
+    payment = transaction('matched-payment', owner=row['id'])
+    await db.payment_transactions.insert_one(payment)
+    await sales.record_recharge(db, payment)
+    item = (await client.get('/sales/workspace')).json()['leads'][0]
+    assert item['status'] == 'first_recharge'
+    assert item['recharge_value'] == 10000
+
+
+async def test_workspace_refresh_repairs_signup_that_missed_email_linking(desk):
+    db, _, client, _, _, _ = desk
+    existing = (await lead(client)).json()['lead']
+    await db.users.insert_one({'id': 'missed-signup', 'role': 'business', 'email': 'owner@acme.io',
+        'created_at': sales.now(), 'approval_status': 'pending'})
+    for _ in range(2):
+        item = (await client.get('/sales/workspace')).json()['leads'][0]
+        assert item['id'] == existing['id']
+        assert item['status'] == 'signed_up'
+        assert item['brand_id'] == 'missed-signup'
+    assert await db.sales_leads.count_documents({}) == 1
+
+
+@pytest.mark.parametrize('condition', ['different_email_same_domain', 'ambiguous_owner', 'lost', 'old_account', 'inactive_owner'])
+async def test_email_linking_does_not_claim_unrelated_or_conflicting_accounts(desk, condition):
+    db, actor, client, users, _, _ = desk
+    await lead(client, status='lost' if condition == 'lost' else 'submitted')
+    if condition == 'lost':
+        await db.sales_leads.update_many({}, {'$set': {'status': 'lost'}})
+    if condition == 'ambiguous_owner':
+        become(actor, users, 'bob')
+        await lead(client, request_id='bob-email-match')
+    if condition == 'inactive_owner':
+        await db.users.update_one({'id': 'alice'}, {'$set': {'banned': True}})
+    row = {'id': 'unclaimed', 'role': 'business', 'email': 'other@acme.io' if condition == 'different_email_same_domain' else 'owner@acme.io',
+        'created_at': (datetime.now(timezone.utc) - timedelta(days=1)).isoformat() if condition == 'old_account' else sales.now()}
+    await db.users.insert_one(dict(row))
+    await sales.link_referral_brand(db, row)
+    assert not (await db.users.find_one({'id': row['id']})).get('salesperson_id')
+    assert await db.sales_leads.count_documents({'brand_id': row['id']}) == 0
+
+
+async def test_real_signup_endpoint_links_lead_without_referral_code(desk, monkeypatch):
+    import server
+    db, _, client, _, _, _ = desk
+    monkeypatch.setattr(server, 'db', db)
+    monkeypatch.setattr(server, 'send_welcome_notification', AsyncMock())
+    existing = (await lead(client, email='sales@gmail.com', brand_name='test3')).json()['lead']
+    response = await server.signup(server.SignupRequest(email='sales@gmail.com', password='Secret123!',
+        role=server.UserRole.BUSINESS, phone='9876543210'))
+    row = await db.users.find_one({'id': response['user_id']})
+    assert row['salesperson_id'] == 'alice'
+    assert row['profile_completed'] is False
+    assert row['profile']['business_name'] == 'test3'
+    assert row['profile']['contact_person'] == 'Private Contact'
+    assert row['profile']['website'] == 'https://acme.io'
+    assert 'notes' not in row['profile']
+    assert 'monthly_budget' not in row['profile']
+    saved = await db.sales_leads.find_one({'id': existing['id']})
+    assert saved['brand_id'] == row['id']
+    assert saved['status'] == 'signed_up'
+    workspace = (await client.get('/sales/workspace')).json()
+    assert workspace['leads'][0]['brand_name'] == 'test3'
+    assert workspace['leads'][0]['status'] == 'signed_up'
