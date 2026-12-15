@@ -372,6 +372,7 @@ class CreatorProfileUpdate(BaseModel):
         extra = "allow"
 
 class BusinessProfileUpdate(BaseModel):
+    contact_person: Optional[str] = Field(default=None, max_length=160)
     business_name: Optional[str] = None
     logo: Optional[str] = None
     banner: Optional[str] = None
@@ -20269,7 +20270,7 @@ async def startup_initialization():
     await seed_categories()
 
     global _sales_reminder_task
-    sales_task = _sales_reminder_task = asyncio.create_task(sales.sales_reminder_loop(lambda: db, sales_router.sales_alert))
+    sales_task = _sales_reminder_task = asyncio.create_task(sales.sales_reminder_loop(lambda: db, sales_router.sales_alert, send_email))
     _video_job_tasks.add(sales_task)
     sales_task.add_done_callback(_video_job_tasks.discard)
 

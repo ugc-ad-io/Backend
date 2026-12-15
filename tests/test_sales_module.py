@@ -711,3 +711,130 @@ async def test_analytics_combines_date_source_person_and_inclusive_indian_dates(
         assert (await client.get('/sales/analytics', params={'period': 'custom', **dates})).status_code == 400
     become(actor, users, 'manager')
     assert 'sales_commission_cost' not in (await client.get('/sales/analytics', params=query)).json()
+
+
+async def test_referral_contact_person_is_created_and_refreshes_from_profile(desk):
+    db, _, client, _, _, _ = desk
+    row = {'id': 'contact-brand', 'role': 'business', 'email': 'contact@example.com',
+        'created_at': sales.now(), 'profile': {'business_name': 'Acme', 'contact_person': 'Priya Shah'},
+        **await sales.referral_fields(db, 'ALICE', 'business')}
+    await db.users.insert_one(dict(row))
+    await sales.link_referral_brand(db, row)
+    saved = await db.sales_leads.find_one({'brand_id': row['id']})
+    assert saved['contact_person'] == 'Priya Shah'
+    await db.users.update_one({'id': row['id']}, {'$set': {'profile.contact_person': 'New Contact'}})
+    response = (await client.get('/sales/workspace')).json()
+    assert response['leads'][0]['contact_person'] == 'New Contact'
+
+
+async def test_matched_lead_keeps_contact_until_brand_supplies_one(desk):
+    db, _, client, _, _, _ = desk
+    await lead(client)
+    row = await brand(db)
+    response = (await client.get('/sales/workspace')).json()
+    assert response['leads'][0]['contact_person'] == 'Private Contact'
+    await db.users.update_one({'id': row['id']}, {'$set': {'profile.contact_person': 'Brand Contact'}})
+    response = (await client.get('/sales/workspace')).json()
+    assert len(response['leads']) == 1
+    assert response['leads'][0]['contact_person'] == 'Brand Contact'
+
+
+async def test_lead_milestones_show_approval_before_first_recharge(desk):
+    db, _, client, _, _, _ = desk
+    await lead(client)
+    row = await brand(db)
+    approval_time = '2026-12-10T10:30:00+00:00'
+    await db.users.update_one({'id': row['id']}, {'$set': {'approved_at': approval_time}})
+    response = (await client.get('/sales/workspace')).json()['leads'][0]
+    assert response['status'] == 'approved'
+    assert response['approved_at'] == approval_time
+    assert response['recharge_count'] == 0
+    assert response['milestones'][-1] == {'stage': 'approved', 'at': approval_time}
+    await db.payment_transactions.insert_one(transaction(completed_at='2026-12-12T11:00:00+00:00'))
+    response = (await client.get('/sales/workspace')).json()['leads'][0]
+    assert response['status'] == 'first_recharge'
+    assert response['milestones'][-1] == {'stage': 'first_recharge', 'at': '2026-12-12T11:00:00+00:00', 'amount': 10000.0}
+    assert response['approved_at'] == approval_time
+
+
+async def test_manual_stage_changes_keep_their_action_dates(desk):
+    _, _, client, _, _, _ = desk
+    created = (await lead(client)).json()['lead']
+    for stage in ['contacted', 'demo_done']:
+        result = await client.patch(f"/sales/leads/{created['id']}", json={'status': stage})
+        assert result.status_code == 200
+    result = (await client.get(f"/sales/leads/{created['id']}")).json()['lead']
+    assert [event['stage'] for event in result['milestones']] == ['submitted', 'contacted', 'demo_done']
+    assert all(event['at'] for event in result['milestones'])
+
+
+async def test_super_admin_configures_first_recharge_email_days(desk):
+    _, actor, client, users, _, _ = desk
+    payload = {'commission_percent': 5, 'dormant_days': 30,
+        'first_recharge_email_enabled': True, 'first_recharge_email_days': 5}
+    for who in ['alice', 'manager']:
+        become(actor, users, who)
+        assert (await client.put('/sales/settings', json=payload)).status_code == 403
+    become(actor, users, 'root')
+    response = await client.put('/sales/settings', json=payload)
+    assert response.status_code == 200
+    assert response.json()['first_recharge_email_days'] == 5
+    assert response.json()['first_recharge_email_enabled'] is True
+    for invalid in [0, 366]:
+        assert (await client.put('/sales/settings', json={**payload, 'first_recharge_email_days': invalid})).status_code == 422
+
+
+async def reminder_brand(desk, age_days=8):
+    db, _, _, _, _, _ = desk
+    row = await brand(db)
+    await db.users.update_one({'id': row['id']}, {'$set': {
+        'approved_at': (datetime.now(timezone.utc) - timedelta(days=age_days)).isoformat()}})
+    await db.users.update_one({'id': 'alice'}, {'$set': {'email': 'alice@example.com'}})
+    await db.sales_settings.update_one({'_id': 'global'}, {'$set': {
+        'first_recharge_email_enabled': True, 'first_recharge_email_days': 7}}, upsert=True)
+    return row
+
+
+async def test_first_recharge_email_goes_only_to_owner_once(desk):
+    db, _, _, _, router, _ = desk
+    await reminder_brand(desk)
+    send = AsyncMock(return_value={'id': 'email-1'})
+    await sales.sweep_sales(db, router.sales_alert, send)
+    await sales.sweep_sales(db, router.sales_alert, send)
+    send.assert_awaited_once()
+    assert send.call_args.args[0] == 'alice@example.com'
+    assert 'Acme' in send.call_args.args[1]
+    assert '7 days' in send.call_args.args[3]
+    assert await db.sales_email_reminders.count_documents({'status': 'sent'}) == 1
+
+
+@pytest.mark.parametrize('condition', ['disabled', 'not_due', 'recharged', 'not_approved', 'unknown_date', 'no_email', 'banned'])
+async def test_first_recharge_email_skips_ineligible_brands(desk, condition):
+    db, _, _, _, router, _ = desk
+    await reminder_brand(desk, age_days=2 if condition == 'not_due' else 8)
+    if condition == 'disabled':
+        await db.sales_settings.update_one({'_id': 'global'}, {'$set': {'first_recharge_email_enabled': False}})
+    elif condition == 'recharged':
+        await db.payment_transactions.insert_one(transaction())
+    elif condition == 'not_approved':
+        await db.users.update_one({'id': 'brand'}, {'$set': {'approval_status': 'pending'}})
+    elif condition == 'unknown_date':
+        await db.users.update_one({'id': 'brand'}, {'$unset': {'approved_at': ''}})
+    elif condition == 'no_email':
+        await db.users.update_one({'id': 'alice'}, {'$unset': {'email': ''}})
+    elif condition == 'banned':
+        await db.users.update_one({'id': 'alice'}, {'$set': {'banned': True}})
+    send = AsyncMock(return_value={'id': 'email-1'})
+    await sales.sweep_sales(db, router.sales_alert, send)
+    send.assert_not_awaited()
+
+
+async def test_failed_first_recharge_email_retries_next_sweep(desk):
+    db, _, _, _, router, _ = desk
+    await reminder_brand(desk)
+    send = AsyncMock(side_effect=[{'error': 'temporary failure'}, {'id': 'email-2'}])
+    await sales.sweep_sales(db, router.sales_alert, send)
+    assert await db.sales_email_reminders.count_documents({'status': 'sent'}) == 0
+    await sales.sweep_sales(db, router.sales_alert, send)
+    assert send.await_count == 2
+    assert await db.sales_email_reminders.count_documents({'status': 'sent'}) == 1
