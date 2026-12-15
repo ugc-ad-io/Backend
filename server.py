@@ -3719,7 +3719,7 @@ def private_offer_context(campaign: dict, cards: list) -> dict:
     invitations = [c for c in cards if c.get("type") == "private_invitation"]
     if any(c.get("status") in ("accept", "accepted") for c in invitations):
         return {}  # An accepted invite wins over duplicate open deliveries.
-    if not any(c.get("status") in ("open", "pending", "counter") for c in invitations):
+    if not any(c.get("status") in ("open", "pending", "counter") for c in cards):
         return {}
     offers = sorted(cards, key=lambda c: c.get("created_at") or "", reverse=True)
     latest = next((c for c in offers if c.get("status") in ("open", "pending", "counter")), None)
@@ -3730,6 +3730,7 @@ def private_offer_context(campaign: dict, cards: list) -> dict:
     brand_turn = sender_is_brand if latest.get("status") == "counter" else not sender_is_brand
     return {"pending": True, "party": "brand" if brand_turn else "creator",
             "is_counter": latest.get("type") == "counter_offer" or latest.get("status") == "counter",
+            "proposed_amount": parse_money((latest.get("fields") or {}).get("modified_price")) or campaign.get("proposed_amount") or campaign.get("total_budget") or campaign.get("budget_max"),
             "card": latest if latest.get("status") in ("open", "pending") else None}
 
 async def private_offer_for_campaign(campaign: dict) -> dict:
@@ -11954,7 +11955,7 @@ async def creator_deal_summaries(campaigns: List[dict], creator_id: str, *, sett
     private_ids = [c["id"] for c in campaigns if c.get("visibility") == PRIVATE_VISIBILITY]
     invite_cards = await db.chat_action_cards.find(
         {"deal_id": {"$in": private_ids}, "type": {"$in": ["private_invitation", "counter_offer"]}},
-        {"_id": 0, "deal_id": 1, "status": 1, "type": 1, "sender_id": 1, "created_at": 1}).to_list(None) if private_ids else []
+        {"_id": 0, "deal_id": 1, "status": 1, "type": 1, "sender_id": 1, "created_at": 1, "fields.modified_price": 1}).to_list(None) if private_ids else []
     offers_by_campaign = {}
     for card in invite_cards:
         offers_by_campaign.setdefault(card["deal_id"], []).append(card)

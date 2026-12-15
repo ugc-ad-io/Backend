@@ -63,3 +63,21 @@ def test_creator_counter_is_waiting_on_brand():
     counter = {**invite(), 'id': 'counter', 'type': 'counter_offer', 'sender_id': 'creator',
                'recipient_id': 'brand', 'created_at': '2026-12-14T09:00:00Z'}
     assert server.private_offer_context(campaign(), [invite('counter'), counter])['party'] == 'brand'
+
+
+@pytest.mark.asyncio
+async def test_standalone_pending_counter_keeps_amount_and_state_in_summary(database):
+    c = campaign()
+    await database.chat_action_cards.insert_one({
+        **invite(), 'id': 'counter', 'type': 'counter_offer', 'sender_id': 'creator',
+        'recipient_id': 'brand', 'fields': {'modified_price': 3000},
+    })
+    offer = await server.private_offer_for_campaign(c)
+    assert offer['pending'] and offer['is_counter'] and offer['party'] == 'brand'
+    assert offer['proposed_amount'] == 3000
+    rows = await server.creator_deal_summaries([c], 'creator', settle_due=False)
+    assert rows[0]['current_state'] == 'Awaiting Brand Response'
+    assert rows[0]['private_offer']['proposed_amount'] == 3000
+    with pytest.raises(HTTPException) as exc:
+        await server.ensure_ready_for_content(c, 'creator')
+    assert exc.value.status_code == 409
