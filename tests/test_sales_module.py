@@ -838,3 +838,37 @@ async def test_failed_first_recharge_email_retries_next_sweep(desk):
     await sales.sweep_sales(db, router.sales_alert, send)
     assert send.await_count == 2
     assert await db.sales_email_reminders.count_documents({'status': 'sent'}) == 1
+
+
+async def test_future_recharge_emails_restart_after_each_successful_payment(desk):
+    db, _, _, _, router, _ = desk
+    await reminder_brand(desk)
+    send = AsyncMock(return_value={'id': 'reminder'})
+    old = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+    await db.payment_transactions.insert_one(transaction('payment-1', completed_at=old))
+    await sales.sweep_sales(db, router.sales_alert, send)
+    assert send.await_count == 1
+    assert 'Recharge follow-up due' in send.call_args.args[1]
+    assert 'last recharged' in send.call_args.args[3]
+    await sales.sweep_sales(db, router.sales_alert, send)
+    assert send.await_count == 1
+    await db.payment_transactions.insert_one(transaction('payment-2', completed_at=sales.now()))
+    await sales.sweep_sales(db, router.sales_alert, send)
+    assert send.await_count == 1
+    await db.payment_transactions.update_one({'id': 'payment-2'}, {'$set': {
+        'completed_at': (datetime.now(timezone.utc) - timedelta(days=7, hours=1)).isoformat()}})
+    await sales.sweep_sales(db, router.sales_alert, send)
+    assert send.await_count == 2
+    await sales.sweep_sales(db, router.sales_alert, send)
+    assert send.await_count == 2
+
+
+async def test_failed_recharge_does_not_restart_email_timer(desk):
+    db, _, _, _, router, _ = desk
+    await reminder_brand(desk)
+    await db.payment_transactions.insert_one(transaction('success', completed_at=(datetime.now(timezone.utc) - timedelta(days=8)).isoformat()))
+    await db.payment_transactions.insert_one(transaction('failed', status='failed', wallet_credited=False))
+    send = AsyncMock(return_value={'id': 'reminder'})
+    await sales.sweep_sales(db, router.sales_alert, send)
+    send.assert_awaited_once()
+    assert 'Recharge follow-up due' in send.call_args.args[1]

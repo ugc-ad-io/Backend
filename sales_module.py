@@ -1116,8 +1116,8 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
     return router
 
 
-async def email_first_recharge_reminder(db, lead, config, send_email):
-    """One email per approval and assigned owner, with retryable delivery claims."""
+async def email_recharge_reminder(db, lead, config, send_email):
+    """One email per recharge gap and assigned owner, with retryable delivery claims."""
     if not send_email or not config['first_recharge_email_enabled'] or not lead.get('brand_id'):
         return
     # Re-read account/payment state so an earlier workspace snapshot cannot send
@@ -1126,8 +1126,10 @@ async def email_first_recharge_reminder(db, lead, config, send_email):
         'salesperson_id': lead['salesperson_id'], 'approval_status': 'approved'})
     if not brand:
         return
-    approved_at = brand.get('approved_at') or brand.get('reviewed_at')
-    if not approved_at:  # Do not invent an approval date for historic accounts.
+    payment = await db.payment_transactions.find_one({'user_id': brand['id'], 'purpose': 'wallet_recharge',
+        'status': 'success', 'wallet_credited': True}, sort=[('completed_at', -1), ('id', -1)])
+    approved_at = (payment.get('completed_at') if payment else brand.get('approved_at') or brand.get('reviewed_at'))
+    if not approved_at:  # Do not invent a date for historic accounts.
         return
     try:
         approved = datetime.fromisoformat(approved_at.replace('Z', '+00:00'))
@@ -1137,14 +1139,13 @@ async def email_first_recharge_reminder(db, lead, config, send_email):
         return
     if approved + timedelta(days=config['first_recharge_email_days']) > datetime.now(timezone.utc):
         return
-    if await db.payment_transactions.find_one({'user_id': brand['id'], 'purpose': 'wallet_recharge',
-            'status': 'success', 'wallet_credited': True}):
-        return
     owner = await db.users.find_one({'id': lead['salesperson_id'], 'role': 'admin',
         'admin_role': {'$in': list(SALES_ROLES)}, 'banned': {'$ne': True}})
     if not owner or not owner.get('email'):
         return
     key = f"first-recharge:{brand['id']}:{owner['id']}:{approved_at}"
+    if payment:
+        key = f"recharge-gap:{brand['id']}:{owner['id']}:{payment.get('id') or payment['_id']}:{approved_at}"
     await db.sales_email_reminders.update_one({'_id': key}, {'$setOnInsert': {
         'status': 'pending', 'lease_until': '', 'brand_id': brand['id'], 'salesperson_id': owner['id']}}, upsert=True)
     claim = uuid.uuid4().hex
@@ -1155,18 +1156,24 @@ async def email_first_recharge_reminder(db, lead, config, send_email):
     if not claimed:
         return
     brand_label = referral_brand_name(brand)
-    message = (f"{brand_label} was approved on {approved.astimezone(timezone(timedelta(hours=5, minutes=30))).strftime('%d %b %Y, %I:%M %p')} IST and has not made its first wallet recharge. "
-        f"Your Super Admin has set the reminder period to {config['first_recharge_email_days']} days. "
+    date_label = approved.astimezone(timezone(timedelta(hours=5, minutes=30))).strftime('%d %b %Y, %I:%M %p')
+    if payment:
+        subject = f"Recharge follow-up due: {brand_label}"
+        event_message = f"{brand_label} last recharged on {date_label} IST and has not recharged again. "
+    else:
+        subject = f"First recharge pending: {brand_label}"
+        event_message = f"{brand_label} was approved on {date_label} IST and has not made its first wallet recharge. "
+    message = (event_message + f"Your Super Admin has set the reminder period to {config['first_recharge_email_days']} days. "
         "Please follow up with the brand from your Sales workspace.")
     try:
-        result = await send_email(owner['email'], f"First recharge pending: {brand_label}",
+        result = await send_email(owner['email'], subject,
             '<p>' + html.escape(message) + '</p>', message)
         if not isinstance(result, dict) or result.get('error') or result.get('skipped') or not result.get('id'):
             raise RuntimeError('Email provider did not confirm delivery acceptance')
         await db.sales_email_reminders.update_one({'_id': key, 'claim': claim}, {'$set': {
             'status': 'sent', 'sent_at': now(), 'provider_id': result['id']}})
     except Exception:
-        log.exception('First recharge reminder failed; retrying next sweep for %s', brand['id'])
+        log.exception('Recharge reminder failed; retrying next sweep for %s', brand['id'])
         await db.sales_email_reminders.update_one({'_id': key, 'claim': claim}, {'$set': {'lease_until': ''}})
 
 
@@ -1192,7 +1199,7 @@ async def sweep_sales(db, alert, send_email=None):
         if lead.get('follow_up_due'):
             await alert(lead['salesperson_id'], 'Sales follow-up due', 'Follow up with ' + lead['brand_name'], f"followup:{lead['id']}:{lead['next_follow_up']}")
         if lead.get('brand_id'):
-            await email_first_recharge_reminder(db, lead, config, send_email)
+            await email_recharge_reminder(db, lead, config, send_email)
             recharge_baseline = lead.get('last_recharge_at') or lead.get('signed_up_at') or lead['created_at']
             if recharge_baseline <= (datetime.now(timezone.utc) - timedelta(days=config['dormant_days'])).isoformat():
                 await alert(lead['salesperson_id'], 'Dormant brand', f"{lead['brand_name']} has not recharged in {config['dormant_days']} days.", f"dormant:{lead['id']}:{recharge_baseline}")
