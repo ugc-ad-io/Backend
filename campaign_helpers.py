@@ -7,6 +7,15 @@ import urllib.parse
 import re
 
 
+def campaign_requires_shipment(campaign: Dict[str, Any]) -> bool:
+    """Product type takes precedence over stale shipping flags on older briefs."""
+    product_type = str(campaign.get('product_type') or '').strip().lower()
+    if product_type in ('digital', 'service', 'other'):
+        return False
+    return (product_type == 'physical' or campaign.get('requires_shipment') is True
+            or campaign.get('shipment_required') is True or campaign.get('shipment_option') == 'yes')
+
+
 def work_review_metadata(campaign: Dict[str, Any], work: Dict[str, Any]) -> Dict[str, Any]:
     """Public brief details and requested duration for the submitted asset slot."""
     keys = (
@@ -220,6 +229,8 @@ def map_legacy_to_new_fields(campaign_data: Dict[str, Any]) -> Dict[str, Any]:
         campaign_data['requires_shipment'] = campaign_data['shipment_required']
     elif campaign_data.get('requires_shipment') is not None:
         campaign_data['shipment_required'] = campaign_data['requires_shipment']
+    campaign_data['requires_shipment'] = campaign_requires_shipment(campaign_data)
+    campaign_data['shipment_required'] = campaign_data['requires_shipment']
     
     # Map free_revisions to revision_limit
     if campaign_data.get('free_revisions') is not None and not campaign_data.get('revision_limit'):

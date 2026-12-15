@@ -39,6 +39,6 @@ async def test_brand_notification_list_and_count_return_200_and_match(monkeypatc
             count = await client.get('/api/notifications/unread-count')
         assert response.status_code == count.status_code == 200
         assert {row['title'] for row in response.json()} == {'New application received', 'Payment received'}
-        assert count.json() == {'count': 2}
+        assert count.json() == {'count': 2, 'user_id': 'brand'}
     finally:
         server.app.dependency_overrides.pop(server.get_current_user, None)

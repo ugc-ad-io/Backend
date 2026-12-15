@@ -6,6 +6,7 @@ entries are immutable; external-payment receipts and reversals are separate even
 import asyncio
 import csv
 import io
+import html
 import logging
 import re
 import uuid
@@ -16,7 +17,7 @@ from urllib.parse import urlparse
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, validator
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
@@ -25,7 +26,7 @@ log = logging.getLogger(__name__)
 SALES_ROLES = ('sales', 'sales_manager')
 PIPELINE = ('submitted', 'contacted', 'demo_done', 'signed_up', 'approved', 'first_recharge', 'repeat_recharge')
 LOST_REASONS = ('No budget', 'Not interested', 'Timing', 'Using another provider', 'Unreachable', 'Other')
-DEFAULTS = {'commission_percent': 5.0, 'inactivity_days': 60, 'dormant_days': 30, 'low_wallet_amount': 2500.0}
+DEFAULTS = {'commission_percent': 5.0, 'inactivity_days': 60, 'dormant_days': 30, 'low_wallet_amount': 2500.0, 'first_recharge_email_enabled': False, 'first_recharge_email_days': 7}
 
 
 def now():
@@ -112,11 +113,32 @@ class LeadInput(BaseModel):
 
 
 class LeadEdit(BaseModel):
+    brand_name: Optional[str] = Field(default=None, min_length=1, max_length=160)
+    website: Optional[str] = Field(default=None, max_length=500)
+    contact_person: Optional[str] = Field(default=None, max_length=160)
+    designation: Optional[str] = Field(default=None, max_length=160)
+    email: Optional[str] = Field(default=None, max_length=254)
+    phone: Optional[str] = Field(default=None, max_length=40)
+    industry: Optional[str] = Field(default=None, max_length=100)
+    monthly_budget: Optional[float] = Field(default=None, ge=0, le=1e10)
+    source: Optional[Literal['past_client', 'cold_outreach', 'referral', 'event']] = None
     status: Optional[Literal['submitted', 'contacted', 'demo_done', 'lost']] = None
     lost_reason: Optional[str] = Field(default=None, max_length=300)
     next_follow_up: Optional[str] = None
     notes: Optional[str] = Field(default=None, max_length=5000)
     _date = validator('next_follow_up', allow_reuse=True)(clean_date)
+
+    @validator('brand_name', 'website', 'contact_person', 'designation', 'email', 'phone', 'industry', 'monthly_budget', 'source', pre=True)
+    def non_null_data(cls, value):
+        if value is None:
+            raise ValueError('Lead data fields cannot be null')
+        return value
+
+    _brand = validator('brand_name', allow_reuse=True)(LeadInput.brand_not_blank.__func__)
+    _email = validator('email', allow_reuse=True)(LeadInput.valid_email.__func__)
+
+    class Config:
+        allow_inf_nan = False
 
 
 class ActivityInput(BaseModel):
@@ -143,6 +165,8 @@ class SettingsInput(BaseModel):
     dormant_days: int = Field(ge=1, le=365)
     inactivity_days: int = Field(default=60, ge=1, le=365)
     low_wallet_amount: float = Field(default=2500, ge=0, le=1e9)
+    first_recharge_email_enabled: bool = False
+    first_recharge_email_days: int = Field(default=7, ge=1, le=365)
 
     class Config:
         allow_inf_nan = False
@@ -203,6 +227,18 @@ class AssetInput(BaseModel):
     def public_link(cls, value):
         if value and not value.startswith(('https://', '/uploads/')):
             raise ValueError('Use an HTTPS asset link or an uploaded file')
+        return value
+
+
+class DemoLoginInput(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=256)
+
+    @validator('email')
+    def valid_email(cls, value):
+        value = value.strip().lower()
+        if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', value):
+            raise ValueError('Enter a valid brand email')
         return value
 
 
@@ -288,22 +324,99 @@ async def referral_fields(db, code, role):
             'sales_assignments': [{'salesperson_id': owner['id'], 'from_at': stamp, 'reason': 'Referral signup'}]}
 
 
-async def link_referral_brand(db, brand):
-    if not brand.get('salesperson_id') or brand.get('role') != 'business':
+async def email_signup_lead(db, brand):
+    """Match an existing prospect by exact email, never by a shared domain."""
+    email = str(brand.get('email') or '').strip().lower()
+    if not email or not brand.get('created_at'):
+        return None
+    matches = await db.sales_leads.find({'brand_id': None, 'status': {'$ne': 'lost'}, '$or': [
+        {'email_key': email}, {'email': re.compile('^' + re.escape(email) + '$', re.I)}]}).to_list(None)
+    try:
+        signup_at = datetime.fromisoformat(brand['created_at'].replace('Z', '+00:00'))
+        if signup_at.tzinfo is None:
+            signup_at = signup_at.replace(tzinfo=timezone.utc)
+        eligible = []
+        for item in matches:
+            created = datetime.fromisoformat(item['created_at'].replace('Z', '+00:00'))
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            if created <= signup_at:
+                eligible.append(item)
+    except (ValueError, TypeError, KeyError):
+        return None
+    owners = {item['salesperson_id'] for item in eligible}
+    if brand.get('salesperson_id'):
+        owners &= {brand['salesperson_id']}
+    if len(owners) != 1:
+        return None  # Conflicting ownership needs a manager decision.
+    owner_id = next(iter(owners))
+    owner = await db.users.find_one({'id': owner_id, 'role': 'admin',
+        'admin_role': {'$in': list(SALES_ROLES)}, 'banned': {'$ne': True}})
+    if not owner:
+        return None
+    return min((item for item in eligible if item['salesperson_id'] == owner_id), key=lambda item: (item['created_at'], item['id']))
+
+
+async def reconcile_email_signups(db, scope):
+    """Recover missed signups on workspace refresh and the hourly sweep."""
+    leads = await db.sales_leads.find({**scope, 'brand_id': None, 'status': {'$ne': 'lost'}},
+        {'email': 1, 'email_key': 1}).to_list(None)
+    emails = {str(row.get('email_key') or row.get('email') or '').strip().lower() for row in leads}
+    patterns = [re.compile('^' + re.escape(email) + '$', re.I) for email in emails if email]
+    if not patterns:
         return
+    async for brand in db.users.find({'role': 'business', 'email': {'$in': patterns},
+            '$or': [{'salesperson_id': {'$exists': False}}, {'salesperson_id': None}]}):
+        await link_referral_brand(db, brand)
+
+
+async def prefill_brand_from_lead(db, brand, lead):
+    # Only form fields, never internal notes, budgets or sales activity.
+    values = {'business_name': lead.get('brand_name'), 'contact_person': lead.get('contact_person'),
+        'website': lead.get('website'), 'industry_category': lead.get('industry'),
+        'phone': brand.get('phone_full') or brand.get('phone') or lead.get('phone')}
+    for field, value in values.items():
+        if not str(value or '').strip() or value == 'Brand name pending':
+            continue
+        await db.users.update_one({'id': brand['id'], '$or': [
+            {f'profile.{field}': {'$exists': False}}, {f'profile.{field}': None}, {f'profile.{field}': ''}]},
+            {'$set': {f'profile.{field}': value}})
+
+
+async def link_referral_brand(db, brand):
+    if brand.get('role') != 'business':
+        return
+    email_lead = await email_signup_lead(db, brand)
+    if not brand.get('salesperson_id'):
+        if not email_lead:
+            return
+        stamp = brand['created_at']
+        fields = {'salesperson_id': email_lead['salesperson_id'], 'sales_attribution_source': 'lead_email',
+            'sales_assigned_at': stamp, 'sales_last_follow_up': stamp,
+            'sales_assignments': [{'salesperson_id': email_lead['salesperson_id'], 'from_at': stamp, 'reason': 'Existing lead email signup'}]}
+        await db.users.update_one({'id': brand['id'], '$or': [
+            {'salesperson_id': {'$exists': False}}, {'salesperson_id': None}]}, {'$set': fields})
+        fresh = await db.users.find_one({'id': brand['id']}, {'_id': 0})
+        if not fresh or not fresh.get('salesperson_id'):
+            return
+        brand = fresh
+        if brand['salesperson_id'] != email_lead['salesperson_id']:
+            email_lead = None
     if await db.sales_leads.find_one({'brand_id': brand['id']}):
         return
     ident = identity({**(brand.get('profile') or {}), **brand})
     clauses = [{k: v} for k, v in ident.items() if v]
-    existing = await db.sales_leads.find_one({'salesperson_id': brand['salesperson_id'], 'brand_id': {'$exists': False},
-        '$or': clauses}) if clauses else None
+    existing = email_lead or (await db.sales_leads.find_one({'salesperson_id': brand['salesperson_id'], 'brand_id': None,
+        '$or': clauses}) if clauses else None)
     if existing:
-        await db.sales_leads.update_one({'id': existing['id'], 'brand_id': {'$exists': False}}, {'$set': {
+        await prefill_brand_from_lead(db, brand, existing)
+        await db.sales_leads.update_one({'id': existing['id'], 'brand_id': None}, {'$set': {
             'brand_id': brand['id'], 'status': 'signed_up', 'signed_up_at': brand['created_at'], 'updated_at': now()}})
     else:
         stamp = brand.get('sales_assigned_at') or now()
         await db.sales_leads.update_one({'_id': 'referral:' + brand['id']}, {'$setOnInsert': {
             'id': 'referral:' + brand['id'], 'brand_id': brand['id'], 'brand_name': referral_brand_name(brand),
+            'contact_person': brand.get('contact_person') or (brand.get('profile') or {}).get('contact_person') or '',
             'email': brand.get('email', ''), 'phone': brand.get('phone_full') or brand.get('phone', ''),
             'website': (brand.get('profile') or {}).get('website', ''), **ident,
             'salesperson_id': brand['salesperson_id'], 'source': 'referral', 'status': 'signed_up',
@@ -404,7 +517,7 @@ async def reassign(db, actor, lead, target, reason):
 
 async def enrich_leads(db, rows):
     brands = {b['id']: b for b in await db.users.find({'id': {'$in': [r.get('brand_id') for r in rows if r.get('brand_id')]}},
-        {'_id': 0, 'id': 1, 'profile.business_name': 1, 'business_name': 1, 'approval_status': 1, 'balance': 1, 'sales_last_seen_at': 1, 'sales_last_follow_up': 1, 'sales_discount_percent': 1}).to_list(None)}
+        {'_id': 0, 'id': 1, 'profile.business_name': 1, 'profile.contact_person': 1, 'contact_person': 1, 'email': 1, 'phone': 1, 'phone_full': 1, 'profile.website': 1, 'profile.phone': 1, 'profile.industry_category': 1, 'business_name': 1, 'created_at': 1, 'approved_at': 1, 'reviewed_at': 1, 'approval_status': 1, 'balance': 1, 'sales_last_seen_at': 1, 'sales_last_follow_up': 1, 'sales_discount_percent': 1}).to_list(None)}
     ids = list(brands)
     campaigns = await db.campaigns.find({'business_id': {'$in': ids}}, {'_id': 0, 'business_id': 1, 'status': 1, 'bids': 1}).to_list(None) if ids else []
     transactions = await db.payment_transactions.find({'user_id': {'$in': ids}, 'purpose': 'wallet_recharge', 'status': 'success', 'wallet_credited': True},
@@ -413,10 +526,22 @@ async def enrich_leads(db, rows):
     config = await settings(db)
     for row in rows:
         row['salesperson_name'] = owners.get(row['salesperson_id'], 'Sales')
+        row['milestones'] = [{'stage': 'submitted', 'at': row.get('created_at')}, *row.get('stage_history', [])]
+        if not row.get('brand_id') and row.get('status') not in ('submitted', None) and not row.get('stage_history'):
+            row['milestones'].append({'stage': row['status'], 'at': None})
         b = brands.get(row.get('brand_id'))
         if b:
-            if row['id'].startswith('referral:'):
-                row['brand_name'] = referral_brand_name(b)
+            contact = str(b.get('contact_person') or (b.get('profile') or {}).get('contact_person') or '').strip()
+            if contact:
+                row['contact_person'] = contact
+            profile = b.get('profile') or {}
+            for field, value in {'email': b.get('email'), 'phone': profile.get('phone') or b.get('phone_full') or b.get('phone'),
+                    'website': profile.get('website'), 'industry': profile.get('industry_category')}.items():
+                if value:
+                    row[field] = value
+            brand_label = referral_brand_name(b)
+            if brand_label != 'Brand name pending' or row['id'].startswith('referral:'):
+                row['brand_name'] = brand_label
             tx = [t for t in transactions if t['user_id'] == b['id']]
             bc = [c for c in campaigns if c['business_id'] == b['id']]
             status = 'signed_up'
@@ -430,6 +555,16 @@ async def enrich_leads(db, rows):
                 recharge_value=money(sum(t.get('amount', 0) for t in tx)), last_recharge_at=max((t.get('completed_at', '') for t in tx), default=None),
                 first_recharge_at=min((t.get('completed_at', '') for t in tx), default=None),
                 last_seen_at=b.get('sales_last_seen_at'), discount_percent=b.get('sales_discount_percent', 0))
+            signed_up_at = row.get('signed_up_at') or b.get('created_at')
+            approved_at = b.get('approved_at') or (b.get('reviewed_at') if b.get('approval_status') == 'approved' else None)
+            row['signed_up_at'] = signed_up_at
+            row['approved_at'] = approved_at
+            row['milestones'].append({'stage': 'signed_up', 'at': signed_up_at})
+            if approved_at or b.get('approval_status') == 'approved':
+                row['milestones'].append({'stage': 'approved', 'at': approved_at})
+            for index, payment in enumerate(sorted(tx, key=lambda item: item.get('completed_at') or '')):
+                row['milestones'].append({'stage': 'first_recharge' if index == 0 else 'repeat_recharge',
+                    'at': payment.get('completed_at'), 'amount': money(payment.get('amount'))})
             row['last_activity_at'] = max(row.get('last_activity_at') or row['created_at'], b.get('sales_last_follow_up') or '')
         expiry = datetime.fromisoformat(row.get('last_activity_at') or row['created_at']) + timedelta(days=config['inactivity_days'])
         row['inactivity_due_at'] = expiry.isoformat()
@@ -490,6 +625,7 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
     async def workspace(user: dict = Depends(actor)):
         db = get_db()
         query = await scoped(db, user)
+        await reconcile_email_signups(db, query)
         leads = await db.sales_leads.find(query, {'_id': 0}).sort('created_at', -1).to_list(None)
         await enrich_leads(db, leads)
         ledger = await db.sales_commissions.find(await scoped(db, user), {'_id': 0}).sort('created_at', -1).to_list(None)
@@ -633,15 +769,22 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
         db = get_db()
         lead = await owned_lead(db, user, lead_id)
         fields = data.dict(exclude_unset=True)
+        if lead.get('brand_id') and {'brand_name', 'contact_person'} & fields.keys():
+            raise HTTPException(400, 'Brand name and contact person come from the business profile')
         if 'status' in fields and lead.get('brand_id'):
             raise HTTPException(400, 'Signed-up brand stages update automatically')
         if 'status' in fields and fields['status'] is None:
             raise HTTPException(400, 'Choose a lead stage')
         if fields.get('status') == 'lost' and not (fields.get('lost_reason') or '').strip():
             raise HTTPException(400, 'Choose a lost reason')
+        if {'email', 'phone', 'website'} & fields.keys():
+            fields.update(identity({**lead, **fields}))
         stamp = now()
         fields.update(updated_at=stamp, last_activity_at=stamp)
-        await db.sales_leads.update_one({'id': lead_id, 'salesperson_id': lead['salesperson_id']}, {'$set': fields})
+        update = {'$set': fields}
+        if fields.get('status') and fields['status'] != lead.get('status'):
+            update['$push'] = {'stage_history': {'stage': fields['status'], 'at': stamp}}
+        await db.sales_leads.update_one({'id': lead_id, 'salesperson_id': lead['salesperson_id']}, update)
         if lead.get('brand_id'):
             await db.users.update_one({'id': lead['brand_id'], 'salesperson_id': lead['salesperson_id']}, {'$set': {'sales_last_follow_up': stamp}})
         await audit(db, user, 'lead.edited', lead_id, {k: lead.get(k) for k in fields}, fields)
@@ -910,6 +1053,20 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
             query = {'$or': [{'actor_id': {'$in': await owner_ids(db, user)}}, {'target_id': {'$in': [r['id'] for r in leads]}}]}
         return await db.sales_audit.find(query, {'_id': 0}).sort('created_at', -1).to_list(500)
 
+    @router.get('/demo-login')
+    async def demo_login(user: dict = Depends(actor)):
+        credentials = await get_db().sales_demo.find_one(
+            {'_id': 'shared-login'}, {'_id': 0, 'email': 1, 'password': 1})
+        return JSONResponse(credentials or {}, headers={'Cache-Control': 'no-store'})
+
+    @router.put('/demo-login')
+    async def save_demo_login(data: DemoLoginInput, user: dict = Depends(super_admin)):
+        await get_db().sales_demo.update_one({'_id': 'shared-login'}, {'$set': {
+            **data.dict(), 'updated_by': user['id'], 'updated_at': now()}}, upsert=True)
+        # Credentials must never appear in audit snapshots or notifications.
+        await audit(get_db(), user, 'demo_login.changed', 'shared-login')
+        return JSONResponse({'success': True}, headers={'Cache-Control': 'no-store'})
+
     DEMO = {'brand_name': 'Demo Studio', 'wallet_balance': 10000, 'campaigns': [
         {'id': 'demo-campaign', 'title': 'Summer skincare launch', 'status': 'active', 'bids': 4}],
         'approval_status': 'approved', 'recharges': 1, 'is_demo': True}
@@ -936,9 +1093,71 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
     return router
 
 
-async def sweep_sales(db, alert):
+async def email_recharge_reminder(db, lead, config, send_email):
+    """One email per recharge gap and assigned owner, with retryable delivery claims."""
+    if not send_email or not config['first_recharge_email_enabled'] or not lead.get('brand_id'):
+        return
+    # Re-read account/payment state so an earlier workspace snapshot cannot send
+    # a reminder for a brand that has already recharged or changed owner.
+    brand = await db.users.find_one({'id': lead['brand_id'], 'role': 'business',
+        'salesperson_id': lead['salesperson_id'], 'approval_status': 'approved'})
+    if not brand:
+        return
+    payment = await db.payment_transactions.find_one({'user_id': brand['id'], 'purpose': 'wallet_recharge',
+        'status': 'success', 'wallet_credited': True}, sort=[('completed_at', -1), ('id', -1)])
+    approved_at = (payment.get('completed_at') if payment else brand.get('approved_at') or brand.get('reviewed_at'))
+    if not approved_at:  # Do not invent a date for historic accounts.
+        return
+    try:
+        approved = datetime.fromisoformat(approved_at.replace('Z', '+00:00'))
+        if approved.tzinfo is None:
+            approved = approved.replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return
+    if approved + timedelta(days=config['first_recharge_email_days']) > datetime.now(timezone.utc):
+        return
+    owner = await db.users.find_one({'id': lead['salesperson_id'], 'role': 'admin',
+        'admin_role': {'$in': list(SALES_ROLES)}, 'banned': {'$ne': True}})
+    if not owner or not owner.get('email'):
+        return
+    key = f"first-recharge:{brand['id']}:{owner['id']}:{approved_at}"
+    if payment:
+        key = f"recharge-gap:{brand['id']}:{owner['id']}:{payment.get('id') or payment['_id']}:{approved_at}"
+    await db.sales_email_reminders.update_one({'_id': key}, {'$setOnInsert': {
+        'status': 'pending', 'lease_until': '', 'brand_id': brand['id'], 'salesperson_id': owner['id']}}, upsert=True)
+    claim = uuid.uuid4().hex
+    claimed = await db.sales_email_reminders.find_one_and_update(
+        {'_id': key, 'status': {'$ne': 'sent'}, 'lease_until': {'$lte': now()}},
+        {'$set': {'claim': claim, 'lease_until': (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()}},
+        return_document=ReturnDocument.AFTER)
+    if not claimed:
+        return
+    brand_label = referral_brand_name(brand)
+    date_label = approved.astimezone(timezone(timedelta(hours=5, minutes=30))).strftime('%d %b %Y, %I:%M %p')
+    if payment:
+        subject = f"Recharge follow-up due: {brand_label}"
+        event_message = f"{brand_label} last recharged on {date_label} IST and has not recharged again. "
+    else:
+        subject = f"First recharge pending: {brand_label}"
+        event_message = f"{brand_label} was approved on {date_label} IST and has not made its first wallet recharge. "
+    message = (event_message + f"Your Super Admin has set the reminder period to {config['first_recharge_email_days']} days. "
+        "Please follow up with the brand from your Sales workspace.")
+    try:
+        result = await send_email(owner['email'], subject,
+            '<p>' + html.escape(message) + '</p>', message)
+        if not isinstance(result, dict) or result.get('error') or result.get('skipped') or not result.get('id'):
+            raise RuntimeError('Email provider did not confirm delivery acceptance')
+        await db.sales_email_reminders.update_one({'_id': key, 'claim': claim}, {'$set': {
+            'status': 'sent', 'sent_at': now(), 'provider_id': result['id']}})
+    except Exception:
+        log.exception('Recharge reminder failed; retrying next sweep for %s', brand['id'])
+        await db.sales_email_reminders.update_one({'_id': key, 'claim': claim}, {'$set': {'lease_until': ''}})
+
+
+async def sweep_sales(db, alert, send_email=None):
     """Hourly durable reminders. Never automatically reassigns anyone's brands."""
     config = await settings(db)
+    await reconcile_email_signups(db, {})
     # Recover referral lead creation if signup was interrupted after the user insert.
     async for brand in db.users.find({'role': 'business', 'salesperson_id': {'$exists': True}}):
         await link_referral_brand(db, brand)
@@ -958,6 +1177,7 @@ async def sweep_sales(db, alert):
         if lead.get('follow_up_due'):
             await alert(lead['salesperson_id'], 'Sales follow-up due', 'Follow up with ' + lead['brand_name'], f"followup:{lead['id']}:{lead['next_follow_up']}")
         if lead.get('brand_id'):
+            await email_recharge_reminder(db, lead, config, send_email)
             recharge_baseline = lead.get('last_recharge_at') or lead.get('signed_up_at') or lead['created_at']
             if recharge_baseline <= (datetime.now(timezone.utc) - timedelta(days=config['dormant_days'])).isoformat():
                 await alert(lead['salesperson_id'], 'Dormant brand', f"{lead['brand_name']} has not recharged in {config['dormant_days']} days.", f"dormant:{lead['id']}:{recharge_baseline}")
@@ -974,10 +1194,10 @@ async def sweep_sales(db, alert):
             await record_recharge(db, transaction)
 
 
-async def sales_reminder_loop(get_db, alert):
+async def sales_reminder_loop(get_db, alert, send_email=None):
     while True:
         try:
-            await sweep_sales(get_db(), alert)
+            await sweep_sales(get_db(), alert, send_email)
         except asyncio.CancelledError:
             raise
         except Exception:

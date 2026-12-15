@@ -20,7 +20,7 @@ def database(monkeypatch):
 async def seed_booking(db, **overrides):
     campaign = {"id": "shipping-deal", "title": "Serum", "business_id": "brand",
                 "selected_creator": "creator", "requires_shipment": True,
-                "status": "in_progress", "booking_status": "price_revision",
+                "status": "in_progress", "booking_status": "accepted",
                 "amount_paid": 1200, "proposed_amount": 1000}
     campaign.update(overrides)
     await db.campaigns.insert_one(campaign)
@@ -45,7 +45,7 @@ async def assert_both_prompts(db):
 
 @pytest.mark.asyncio
 async def test_counter_price_acceptance_persists_prompts_in_both_feeds(database):
-    await seed_booking(database)
+    await seed_booking(database, booking_status="price_revision")
     await server.decide_booking_price("shipping-deal", server.BookingPriceDecision(action="accept"),
                                       {"id": "brand", "role": "business"})
     await assert_both_prompts(database)
@@ -69,7 +69,7 @@ async def test_prompts_are_not_duplicated_on_retry(database):
 
 @pytest.mark.asyncio
 async def test_non_shipping_booking_does_not_ask_for_addresses(database):
-    await seed_booking(database, requires_shipment=False)
+    await seed_booking(database, requires_shipment=False, booking_status="price_revision")
     await server.decide_booking_price("shipping-deal", server.BookingPriceDecision(action="accept"),
                                       {"id": "brand", "role": "business"})
     assert await database.in_app_notifications.count_documents({"category": "delivery_address"}) == 0

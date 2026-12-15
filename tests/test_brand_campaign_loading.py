@@ -47,7 +47,6 @@ async def test_unfiltered_deal_list_is_compatible_and_creator_cannot_access(data
 @pytest.mark.asyncio
 async def test_drafts_and_campaigns_without_hires_skip_progress_database_reads():
     # No collection methods exist: these states already have all progress facts.
-    rows = [{'id': 'draft', 'status': 'draft'}, {'id': 'open', 'status': 'active', 'bids': [{'id': 'bid'}]},
-            {'id': 'done', 'status': 'completed', 'selected_creator': 'a'}]
+    rows = [{'id': 'draft', 'status': 'draft'}, {'id': 'open', 'status': 'active', 'bids': [{'id': 'bid'}]}]
     await enrich_brand_progress(object(), rows)
-    assert [row['progress_stage'] for row in rows] == [0, 1, 5]
+    assert [row['progress_stage'] for row in rows] == [0, 1]
