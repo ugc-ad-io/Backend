@@ -13667,7 +13667,7 @@ async def quote_deal_shipping(deal_id: str, data: ShipLabelRequest, current_user
     # using the configured token without enabling the live booking helpers.
     token = (os.environ.get("DELHIVERY_API_TOKEN") or "").strip()
     if not token:
-        raise HTTPException(503, "Shipping estimate unavailable: no Delhivery API key is configured. Demo shipping can continue without it.")
+        raise HTTPException(503, "Shipping estimate unavailable: no Delhivery API key is configured. Please contact support before confirming shipment.")
     if not re.fullmatch(r"\d{6}", str(data.pickup_address.pincode)) or not re.fullmatch(r"\d{6}", str(delivery.get("pincode"))):
         raise HTTPException(422, "Valid pickup and delivery pincodes are required for a shipping quote")
     try:
@@ -13680,7 +13680,7 @@ async def quote_deal_shipping(deal_id: str, data: ShipLabelRequest, current_user
     except HTTPException:
         raise
     except Exception:
-        raise HTTPException(502, "Could not fetch the Delhivery estimate. Demo shipping can continue without it.")
+        raise HTTPException(502, "Could not fetch the Delhivery estimate. Please retry before confirming shipment.")
     from shipping_payments import store_quote
     return await store_quote(db, campaign, creator_id,
         {"description": data.description, "weight": data.weight, "dimensions": dims},

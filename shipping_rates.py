@@ -19,4 +19,4 @@ def courier_amount(response):
             raise ValueError()
         return float(amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
     except (AttributeError, InvalidOperation, ValueError, TypeError):
-        raise HTTPException(502, 'Delhivery could not provide a shipping estimate. Demo shipping can continue without it.')
+        raise HTTPException(502, 'Delhivery could not provide a shipping estimate. Please retry before confirming shipment.')
