@@ -2854,6 +2854,9 @@ def normalize_wallet_transaction(source: dict, default_type: str = "Wallet Recha
     elif tx_type in ["revision_fee", "paid_revision"]:
         tx_type = "Revision Fee"
         direction = "debit"
+    elif tx_type == "shipping_fee":
+        tx_type = "Shipping Fee"
+        direction = "debit"
     elif tx_type in ["escrow_refund", "refund_escrow"]:
         tx_type = "Escrow Refund"
         direction = "credit"
@@ -13203,6 +13206,7 @@ class ShipLabelRequest(BaseModel):
     weight: float                       # kg
     dimensions: Optional[ShipLabelDimensions] = None
     pickup_address: ShipLabelPickupAddress
+    quote_id: Optional[str] = None
 
 async def get_brand_deal_campaign(deal_id: str, current_user: dict) -> dict:
     """Resolve a deal id to a campaign and assert the caller is its brand."""
@@ -13374,7 +13378,7 @@ def creator_delivery_address(user: dict) -> Optional[dict]:
 DELHIVERY_BASE = os.environ.get("DELHIVERY_BASE_URL", "https://track.delhivery.com")
 
 def shipping_test_mode() -> bool:
-    return os.environ.get("SHIPPING_TEST_MODE", "false").strip().lower() in {"true", "1", "yes", "on"}
+    return os.environ.get("SHIPPING_TEST_MODE", "true").strip().lower() in {"true", "1", "yes", "on"}
 
 
 def delhivery_token() -> str:
@@ -13444,6 +13448,7 @@ def delhivery_create_package(order_id: str, pickup_name: str, delivery: dict,
         "phone": str(delivery.get("phone") or ""),
         "order": order_id,
         "payment_mode": "Prepaid",
+        "shipping_mode": "Surface",
         "products_desc": (description or "Campaign product")[:100],
         "quantity": "1",
         "weight": str(int(max(0.05, float(weight_kg or 0.5)) * 1000)),  # Delhivery wants grams
@@ -13526,6 +13531,10 @@ async def create_shipping_label(deal_id: str, data: ShipLabelRequest, current_us
     dims = (data.dimensions.dict() if data.dimensions else {}) or {}
 
     # ─── COURIER LABEL ─────────────────────────────────────────────────────────
+    from shipping_payments import confirmed_payment
+    await confirmed_payment(db, campaign, creator_id,
+        {"description": data.description, "weight": data.weight, "dimensions": dims},
+        data.pickup_address.dict(), delivery or {}, shipping_test_mode())
     if delhivery_token():
         # Real Delhivery shipment — needs the creator's delivery address; a real
         # courier can't manifest a package to nowhere.
@@ -13637,21 +13646,68 @@ async def generate_deal_label(deal_id: str, current_user: dict = Depends(get_cur
     return await generate_saved_shipping_label(campaign, creator_id)
 
 
+@api_router.post("/deals/{deal_id}/shipping-quote")
+async def quote_deal_shipping(deal_id: str, data: ShipLabelRequest, current_user: dict = Depends(get_current_user)):
+    from shipping_rates import chargeable_grams, courier_amount
+    campaign, creator_id = await get_brand_deal_context(deal_id, current_user)
+    if not creator_id or creator_id not in selected_creator_ids(campaign):
+        raise HTTPException(400, "Select a creator before requesting shipping")
+    if not campaign_requires_shipment(campaign):
+        raise HTTPException(400, "This deal does not require shipping")
+    await require_shipping_unlocked(campaign)
+    if campaign.get("status") in {"rejected", "cancelled", "banned", "paused", "completed"}:
+        raise HTTPException(400, "This campaign is closed for shipping")
+    dims = data.dimensions.dict() if data.dimensions else {}
+    grams = chargeable_grams(data.weight, dims)
+    sh = await find_shipment(campaign["id"], creator_id) or {}
+    delivery = sh.get("delivery_address") or {}
+    if not delivery.get("pincode"):
+        raise HTTPException(409, "The creator must confirm their delivery address before we can fetch the shipping price.")
+    # Test mode still forbids bookings. This explicit preview is a read-only GET,
+    # using the configured token without enabling the live booking helpers.
+    token = (os.environ.get("DELHIVERY_API_TOKEN") or "").strip()
+    if not token:
+        raise HTTPException(503, "Shipping estimate unavailable: no Delhivery API key is configured. Demo shipping can continue without it.")
+    if not re.fullmatch(r"\d{6}", str(data.pickup_address.pincode)) or not re.fullmatch(r"\d{6}", str(delivery.get("pincode"))):
+        raise HTTPException(422, "Valid pickup and delivery pincodes are required for a shipping quote")
+    try:
+        response = requests.get(f"{DELHIVERY_BASE}/api/kinko/v1/invoice/charges/.json",
+            params={"md": "S", "ss": "Delivered", "o_pin": data.pickup_address.pincode,
+                    "d_pin": delivery["pincode"], "cgm": grams, "pt": "Pre-paid"},
+            headers={"Authorization": f"Token {token}", "Accept": "application/json"}, timeout=20)
+        response.raise_for_status()
+        amount = courier_amount(response.json())
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(502, "Could not fetch the Delhivery estimate. Demo shipping can continue without it.")
+    from shipping_payments import store_quote
+    return await store_quote(db, campaign, creator_id,
+        {"description": data.description, "weight": data.weight, "dimensions": dims},
+        data.pickup_address.dict(), delivery, amount, shipping_test_mode())
+
+
 @api_router.post("/deals/{deal_id}/request-shipment")
 async def request_shipment(deal_id: str, data: ShipLabelRequest, current_user: dict = Depends(get_current_user)):
     """Brand submits product + pickup details → creates a shipment REQUEST. The admin
     shipping queue then generates the label and marks it shipped. The creator's
     delivery address is captured server-side and is NEVER shown to the brand."""
     campaign, creator_id = await get_brand_deal_context(deal_id, current_user)
-    if campaign.get("status") in ["rejected", "cancelled", "banned"] or campaign.get("booking_status") == "declined":
+    if campaign.get("status") in ["rejected", "cancelled", "banned", "paused", "completed"] or campaign.get("booking_status") == "declined":
         raise HTTPException(status_code=400, detail="This campaign is closed and cannot request shipment")
     if not campaign_requires_shipment(campaign):
         raise HTTPException(status_code=400, detail="This deal does not require a shipment")
     await require_shipping_unlocked(campaign)
 
-    creator = await db.users.find_one({"id": creator_id}, {"_id": 0}) or {}
     creator_confirmed = bool((await find_shipment(campaign["id"], creator_id) or {}).get("delivery_address"))
     dims = (data.dimensions.dict() if data.dimensions else {}) or {}
+    from shipping_payments import pay_quote
+    existing = await find_shipment(campaign["id"], creator_id) or {}
+    if existing.get("tracking_number"):
+        return {"message": "Shipment already booked", "status": existing.get("status"), "shipping_charge": existing.get("shipping_charge")}
+    payment = await pay_quote(db, campaign, creator_id, data.quote_id,
+        {"description": data.description, "weight": data.weight, "dimensions": dims},
+        data.pickup_address.dict(), existing.get("delivery_address") or {}, shipping_test_mode())
 
     shipment_doc = {
         "campaign_id": campaign["id"],
@@ -13663,6 +13719,10 @@ async def request_shipment(deal_id: str, data: ShipLabelRequest, current_user: d
         "courier_status": "requested",
         "status": "requested",
         "requested_at": now_iso(),
+        "shipping_charge": payment["amount"],
+        "shipping_payment_id": payment["id"],
+        "shipping_paid_by": "brand",
+        "is_test": shipping_test_mode(),
         "updated_at": now_iso(),
     }
     await db.shipments.update_one(await shipment_match_filter(campaign["id"], creator_id), {"$set": shipment_doc}, upsert=True)
@@ -13670,7 +13730,7 @@ async def request_shipment(deal_id: str, data: ShipLabelRequest, current_user: d
                                "Brand submitted product & pickup details. Awaiting label from the platform.", creator_id=creator_id)
     await insert_deal_system_message(campaign, "The brand submitted shipment details. The platform team will prepare the label shortly.", creator_id=creator_id)
     generated = await auto_generate_shipping_label(campaign, creator_id)
-    return {"message": "Shipment requested", "status": "requested", **(generated or {})}
+    return {"message": "Shipment requested", "status": "requested", "shipping_charge": payment["amount"], **(generated or {})}
 
 
 @api_router.post("/deals/{deal_id}/mark-picked-up")

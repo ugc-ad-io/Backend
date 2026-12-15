@@ -26,6 +26,8 @@ def test_test_mode_blocks_real_courier_calls_even_with_live_token(monkeypatch):
 
 
 def test_simulated_shipment_does_not_book_or_charge_courier(monkeypatch):
+    import shipping_payments
+    monkeypatch.setattr(shipping_payments, 'confirmed_payment', AsyncMock(return_value={'amount': 118}))
     monkeypatch.setenv('SHIPPING_TEST_MODE', 'true')
     monkeypatch.setenv('DELHIVERY_API_TOKEN', 'configured-live-token')
     campaign = {'id': 'campaign', 'business_id': 'brand', 'requires_shipment': True,

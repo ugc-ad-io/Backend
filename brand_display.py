@@ -8,14 +8,14 @@ async def enrich_brand_progress(db, campaigns):
         return
     fixed_statuses = {'draft', 'pending_approval', 'rejected', 'paused', 'cancelled',
                       'banned', 'awaiting_brand_confirmation', 'completed'}
-    ids = [c['id'] for c in campaigns if c.get('id') and c.get('status') not in fixed_statuses
+    ids = [c['id'] for c in campaigns if c.get('id') and c.get('status') not in (fixed_statuses - {'completed'})
            and (c.get('selected_creators') or c.get('selected_creator'))]
     query = {'campaign_id': {'$in': ids}}
     works, escrows, shipments = await asyncio.gather(
         db.work_submissions.find(query, {'_id': 0, 'campaign_id': 1, 'creator_id': 1,
             'status': 1, 'submitted_at': 1, 'created_at': 1}).to_list(10000),
         db.escrow.find(query, {'_id': 0, 'campaign_id': 1, 'creator_id': 1,
-            'status': 1, 'payout_status': 1}).to_list(10000),
+            'status': 1, 'payout_status': 1, 'created_at': 1}).to_list(10000),
         db.shipments.find(query, {'_id': 0, 'campaign_id': 1, 'creator_id': 1,
             'status': 1, 'courier_status': 1, 'shipped_at': 1}).to_list(10000),
     ) if ids else ([], [], [])
@@ -28,6 +28,15 @@ async def enrich_brand_progress(db, campaigns):
     for c in campaigns:
         hired = c.get('selected_creators') or ([c['selected_creator']] if c.get('selected_creator') else [])
         hired = [str(v) for v in hired]
+        # Each creator enters the process when their own hire is funded.
+        # Campaign work_started_at belongs to the first hire only.
+        c['creator_started_at'] = {}
+        for creator in hired:
+            dates = [e['created_at'] for e in grouped[1][c['id']]
+                     if e.get('created_at') and (str(e.get('creator_id') or '') == creator
+                     or (len(hired) == 1 and not e.get('creator_id') and e.get('status') in {'held', 'released'}))]
+            if dates:
+                c['creator_started_at'][creator] = min(dates)
         status = c.get('status')
         required = bool(c.get('requires_shipment') or c.get('shipment_required') or c.get('shipment_option') == 'yes')
         c['requires_shipment'] = required
