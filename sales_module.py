@@ -297,7 +297,7 @@ async def scoped(db, user, field='salesperson_id'):
 
 
 async def owned_lead(db, user, lead_id):
-    query = {'id': lead_id, **await scoped(db, user)}
+    query = {'id': lead_id, 'deleted_at': None, **await scoped(db, user)}
     lead = await db.sales_leads.find_one(query, {'_id': 0})
     if not lead:
         raise HTTPException(404, 'Lead not found')
@@ -328,6 +328,8 @@ async def validate_discount_target(db, offer, brand):
         matches = offer['brand_id'] == brand.get('id')
     else:
         lead = await db.sales_leads.find_one({'id': offer['lead_id']}) or {}
+        if lead.get('deleted_at'):
+            raise HTTPException(400, 'This discount belongs to a deleted lead')
         email = str(offer.get('target_email') or lead.get('email') or '').strip().lower()
         phone = offer.get('target_phone') or identity(lead).get('phone_key')
         matches = email == str(brand.get('email') or '').strip().lower() if email else bool(phone and phone == identity(brand).get('phone_key'))
@@ -397,7 +399,7 @@ async def email_signup_lead(db, brand):
     email = str(brand.get('email') or '').strip().lower()
     if not email or not brand.get('created_at'):
         return None
-    matches = await db.sales_leads.find({'brand_id': None, 'status': {'$ne': 'lost'}, '$or': [
+    matches = await db.sales_leads.find({'deleted_at': None, 'brand_id': None, 'status': {'$ne': 'lost'}, '$or': [
         {'email_key': email}, {'email': re.compile('^' + re.escape(email) + '$', re.I)}]}).to_list(None)
     try:
         signup_at = datetime.fromisoformat(brand['created_at'].replace('Z', '+00:00'))
@@ -427,7 +429,7 @@ async def email_signup_lead(db, brand):
 
 async def reconcile_email_signups(db, scope):
     """Recover missed signups on workspace refresh and the hourly sweep."""
-    leads = await db.sales_leads.find({**scope, 'brand_id': None, 'status': {'$ne': 'lost'}},
+    leads = await db.sales_leads.find({**scope, 'deleted_at': None, 'brand_id': None, 'status': {'$ne': 'lost'}},
         {'email': 1, 'email_key': 1}).to_list(None)
     emails = {str(row.get('email_key') or row.get('email') or '').strip().lower() for row in leads}
     patterns = [re.compile('^' + re.escape(email) + '$', re.I) for email in emails if email]
@@ -478,7 +480,7 @@ async def link_referral_brand(db, brand):
         return
     ident = identity({**(brand.get('profile') or {}), **brand})
     clauses = [{k: v} for k, v in ident.items() if v]
-    existing = email_lead or (await db.sales_leads.find_one({'salesperson_id': brand['salesperson_id'], 'brand_id': None,
+    existing = email_lead or (await db.sales_leads.find_one({'deleted_at': None, 'salesperson_id': brand['salesperson_id'], 'brand_id': None,
         '$or': clauses}) if clauses else None)
     if existing:
         await prefill_brand_from_lead(db, brand, existing)
@@ -545,7 +547,7 @@ def brand_fee_percent(brand, standard=20):
 async def duplicates(db, data, user):
     ident = identity(data)
     clauses = [{k: v} for k, v in ident.items() if v]
-    rows = await db.sales_leads.find({'$or': clauses}, {'_id': 0, 'salesperson_id': 1, 'created_at': 1}).limit(10).to_list(10) if clauses else []
+    rows = await db.sales_leads.find({'deleted_at': None, '$or': clauses}, {'_id': 0, 'salesperson_id': 1, 'created_at': 1}).limit(10).to_list(10) if clauses else []
     # Existing brands may predate the sales module, so check their original fields too.
     brand_clauses = []
     if ident['email_key']:
@@ -702,7 +704,7 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
     @router.get('/workspace')
     async def workspace(user: dict = Depends(actor)):
         db = get_db()
-        query = await scoped(db, user)
+        query = {**await scoped(db, user), 'deleted_at': None}
         await reconcile_email_signups(db, query)
         leads = await db.sales_leads.find(query, {'_id': 0}).sort('created_at', -1).to_list(None)
         await enrich_leads(db, leads)
@@ -822,7 +824,7 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
     @router.get('/export')
     async def export_leads(user: dict = Depends(actor)):
         db = get_db()
-        rows = await db.sales_leads.find(await scoped(db, user), {'_id': 0}).to_list(None)
+        rows = await db.sales_leads.find({**await scoped(db, user), 'deleted_at': None}, {'_id': 0}).to_list(None)
         await enrich_leads(db, rows)
         output = io.StringIO(newline='')
         columns = ['brand_name', 'industry', 'source', 'status', 'contact_person', 'designation', 'email', 'phone', 'website', 'notes', 'monthly_budget']
@@ -846,6 +848,21 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
         activities = await db.sales_activities.find({'lead_id': lead_id}, {'_id': 0}).sort('created_at', -1).to_list(200)
         await audit(db, user, 'lead.viewed', lead_id)
         return {'lead': lead, 'activities': activities}
+
+    @router.delete('/leads/{lead_id}')
+    async def delete_lead(lead_id: str, user: dict = Depends(actor)):
+        db = get_db()
+        lead = await owned_lead(db, user, lead_id)
+        stamp = now()
+        # Retain attribution, history and financial records; hide the CRM entry.
+        result = await db.sales_leads.update_one(
+            {'id': lead_id, 'salesperson_id': lead['salesperson_id'], 'deleted_at': None},
+            {'$set': {'deleted_at': stamp, 'deleted_by': user['id'], 'updated_at': stamp}})
+        if not result.modified_count:
+            raise HTTPException(409, 'Lead changed. Refresh and try again.')
+        await audit(db, user, 'lead.deleted', lead_id,
+                    before={'brand_name': lead.get('brand_name')}, after={'deleted_at': stamp})
+        return {'success': True}
 
     @router.patch('/leads/{lead_id}')
     async def edit_lead(lead_id: str, data: LeadEdit, user: dict = Depends(actor)):
@@ -1072,7 +1089,7 @@ def make_sales_router(get_db, current_user, notify_user, notify_admins, persist_
                 raise HTTPException(400, 'From date must be on or before To date')
             date_scope = {'$gte': begin.astimezone(timezone.utc).isoformat(),
                           '$lt': (end + timedelta(days=1)).astimezone(timezone.utc).isoformat()}
-        lead_query = {'$and': [scope, *([{'source': source}] if source else []),
+        lead_query = {'$and': [scope, {'deleted_at': None}, *([{'source': source}] if source else []),
                               *([{'created_at': date_scope}] if date_scope else [])]}
         entry_conditions = [scope, *([{'created_at': date_scope}] if date_scope else [])]
         if source:
@@ -1292,7 +1309,7 @@ async def sweep_sales(db, alert, send_email=None):
     # Recover referral lead creation if signup was interrupted after the user insert.
     async for brand in db.users.find({'role': 'business', 'salesperson_id': {'$exists': True}}):
         await link_referral_brand(db, brand)
-    rows = await db.sales_leads.find({}, {'_id': 0}).to_list(None)
+    rows = await db.sales_leads.find({'deleted_at': None}, {'_id': 0}).to_list(None)
     await enrich_leads(db, rows)
     admins = await db.users.find({'role': 'admin', '$or': [{'admin_role': {'$in': ['founder', 'sales_manager']}}, {'admin_role': None}]}, {'id': 1}).to_list(None)
     for lead in rows:

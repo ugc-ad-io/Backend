@@ -93,6 +93,69 @@ def transaction(tx='tx1', owner='brand', **fields):
         'amount': 10000, 'bonus_amount': 1000, 'completed_at': sales.now(), **fields}
 
 
+async def test_delete_lead_hides_pipeline_export_and_future_followups(desk):
+    db, actor, client, users, _, _ = desk
+    item = (await lead(client)).json()['lead']
+    url = '/sales/leads/' + item['id']
+    assert (await client.delete(url)).status_code == 200
+    saved = await db.sales_leads.find_one({'id': item['id']})
+    assert saved['deleted_at']
+    assert saved['deleted_by'] == 'alice'
+    assert (await client.get('/sales/workspace')).json()['leads'] == []
+    assert 'Acme' not in (await client.get('/sales/export')).text
+    assert (await client.get(url)).status_code == 404
+    assert (await client.patch(url, json={'notes': 'Revive'})).status_code == 404
+    assert (await client.delete(url)).status_code == 404
+    alert = AsyncMock()
+    await sales.sweep_sales(db, alert)
+    alert.assert_not_awaited()
+    become(actor, users, 'root')
+    analytics = (await client.get('/sales/analytics', params={'period': 'all_time'})).json()
+    assert not any(analytics['funnel'].values())
+    audit = await db.sales_audit.find_one({'action': 'lead.deleted', 'target_id': item['id']})
+    assert audit['before']['brand_name'] == 'Acme'
+
+
+async def test_delete_lead_enforces_access_and_allows_manager(desk):
+    db, actor, client, users, _, _ = desk
+    item = (await lead(client)).json()['lead']
+    url = '/sales/leads/' + item['id']
+    become(actor, users, 'bob')
+    assert (await client.delete(url)).status_code == 404
+    actor.clear(); actor.update({'id': 'business', 'role': 'business'})
+    assert (await client.delete(url)).status_code == 403
+    become(actor, users, 'manager')
+    assert (await client.delete(url)).status_code == 200
+
+
+async def test_deleted_brand_lead_stays_hidden_and_keeps_financial_history(desk):
+    db, _, client, _, _, _ = desk
+    row = await brand(db)
+    await sales.record_recharge(db, transaction())
+    item = await db.sales_leads.find_one({'brand_id': row['id']})
+    assert (await client.delete('/sales/leads/' + item['id'])).status_code == 200
+    await sales.link_referral_brand(db, row)
+    await sales.sweep_sales(db, AsyncMock())
+    assert (await client.get('/sales/workspace')).json()['leads'] == []
+    assert await db.sales_leads.count_documents({'brand_id': row['id']}) == 1
+    assert await db.users.count_documents({'id': row['id']}) == 1
+    assert await db.sales_commissions.count_documents({'brand_id': row['id']}) == 1
+
+
+async def test_deleted_prospect_is_not_matched_on_signup_or_discount_redemption(desk):
+    db, actor, client, users, _, _ = desk
+    item = (await lead(client)).json()['lead']
+    offer = (await client.post('/sales/leads/' + item['id'] + '/discounts', json={'percent': 10, 'reason': 'Pitch'})).json()
+    become(actor, users, 'root')
+    await client.post('/sales/discounts/' + offer['id'] + '/decision', json={'decision': 'approved'})
+    assert (await client.delete('/sales/leads/' + item['id'])).status_code == 200
+    row = {'id': 'new-brand', 'role': 'business', 'email': 'owner@acme.io', 'created_at': sales.now()}
+    assert await sales.email_signup_lead(db, row) is None
+    offer = await db.sales_discounts.find_one({'id': offer['id']})
+    with pytest.raises(HTTPException):
+        await sales.redeem_discount_code(db, row, offer['discount_code'])
+
+
 async def test_edit_lead_data_persists_identity_and_audits_without_changing_ownership(desk):
     db, actor, client, users, _, _ = desk
     created = (await lead(client)).json()['lead']
