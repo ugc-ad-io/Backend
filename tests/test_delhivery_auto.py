@@ -18,6 +18,8 @@ def namespace(shipment, sibling=None):
     nodes = [n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name in names]
     ns = dict(HTTPException=CourierError, find_shipment=AsyncMock(return_value=shipment),
               delhivery_token=lambda: 'configured', shipping_test_mode=lambda: False,
+              require_live_shipping=lambda: None, reject_test_shipment_in_live_mode=lambda sh: None,
+              ensure_delhivery_pickup=AsyncMock(return_value={}),
               ShipLabelRequest=lambda **kw: kw,
               person_deal_id=lambda c, uid: c['id'] + '~' + uid,
               create_shipping_label=AsyncMock(return_value={'tracking_number': 'AWB123'}),
@@ -74,14 +76,14 @@ def test_rejection_preserves_details_for_retry():
     assert 'pickup_address' not in update
 
 
-def test_multi_creator_reuses_brand_details_from_sibling_shipment():
+def test_multi_creator_reuses_product_but_requires_own_pickup_confirmation():
     # Brand submitted pickup + product for creator A only; creator B confirmed their address.
     ns = namespace({'delivery_address': {'line1': 'Creator B home'}, 'product': {}}, sibling=READY)
-    assert asyncio.run(ns['auto_generate_shipping_label'](CAMPAIGN, 'creator-b'))['tracking_number'] == 'AWB123'
-    deal, payload, _ = ns['create_shipping_label'].call_args.args
-    assert deal == 'campaign~creator-b'
-    assert payload['pickup_address'] == READY['pickup_address']
-    assert payload['weight'] == 0.5
+    assert asyncio.run(ns['auto_generate_shipping_label'](CAMPAIGN, 'creator-b')) is None
+    ns['create_shipping_label'].assert_not_called()
+    details = asyncio.run(ns['find_shipment_with_brand_details']('campaign', 'creator-b'))
+    assert details['product']['weight'] == 0.5
+    assert not details.get('pickup_address')
 
 
 def test_missing_creator_address_says_so():

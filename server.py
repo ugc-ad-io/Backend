@@ -3290,6 +3290,9 @@ def normalize_shipment(campaign: dict, shipment: Optional[dict]) -> dict:
         "courier_name": shipment.get('courier_name') or shipment.get('courier'),
         "label_url": shipment.get('label_url'),
         "label_error": shipment.get('label_error'),
+        "pickup_request_id": shipment.get("pickup_request_id"),
+        "pickup_error": shipment.get("pickup_error"),
+        "pickup_date": shipment.get("pickup_date"),
         "courier_tracking_url": shipment.get('courier_tracking_url') or shipment.get('tracking_url'),
         "courier_status": status_map.get(raw_status, raw_status),
         "expected_delivery_at": shipment.get('expected_delivery_at') or shipment.get('expected_delivery'),
@@ -13372,13 +13375,12 @@ def creator_delivery_address(user: dict) -> Optional[dict]:
 
 
 # ─── DELHIVERY COURIER ───────────────────────────────────────────────────────
-# Real label + tracking. Active when SHIPPING_TEST_MODE is off and DELHIVERY_API_TOKEN is set (production
-# token → track.delhivery.com); without it the Phase-1 mock below still works
-# for local dev. Sync `requests` calls, same as the rest of this file.
+# Live shipping is the default. Simulation requires SHIPPING_TEST_MODE=true.
+# Missing production credentials must never create a simulated shipment.
 DELHIVERY_BASE = os.environ.get("DELHIVERY_BASE_URL", "https://track.delhivery.com")
 
 def shipping_test_mode() -> bool:
-    return os.environ.get("SHIPPING_TEST_MODE", "true").strip().lower() in {"true", "1", "yes", "on"}
+    return os.environ.get("SHIPPING_TEST_MODE", "false").strip().lower() in {"true", "1", "yes", "on"}
 
 
 def delhivery_token() -> str:
@@ -13389,16 +13391,36 @@ def delhivery_token() -> str:
 def _dlv_headers() -> dict:
     if shipping_test_mode():
         raise HTTPException(status_code=503, detail="Real courier requests are disabled in shipment test mode")
+    require_live_shipping()
     return {"Authorization": f"Token {delhivery_token()}",
             "Content-Type": "application/json", "Accept": "application/json"}
 
+def require_live_shipping():
+    if shipping_test_mode():
+        return
+    if not delhivery_token():
+        raise HTTPException(503, "Delhivery is not configured on the server. No shipment has been booked.")
+    if DELHIVERY_BASE.rstrip("/") != "https://track.delhivery.com":
+        raise HTTPException(503, "Live shipping requires the production Delhivery API host.")
+
+
+def reject_test_shipment_in_live_mode(shipment):
+    if not shipping_test_mode() and (shipment.get("is_test") or
+            str(shipment.get("tracking_number") or "").upper().startswith("TEST")):
+        raise HTTPException(409, "This is a demo shipment. Contact support to reconcile its demo payment before creating a real shipment.")
+
+
 def delhivery_pin_serviceable(pincode) -> bool:
+    headers = _dlv_headers()
     try:
         r = requests.get(f"{DELHIVERY_BASE}/c/api/pin-codes/json/",
-                         params={"filter_codes": str(pincode)}, headers=_dlv_headers(), timeout=20)
-        return bool((r.json() or {}).get("delivery_codes"))
+                         params={"filter_codes": str(pincode)}, headers=headers, timeout=20)
+        r.raise_for_status()
+        codes = (r.json() or {}).get("delivery_codes") or []
+        return any(str((code.get("postal_code") or {}).get("pre_paid") or "").upper() == "Y" for code in codes)
     except Exception:
-        return True  # serviceability is advisory — a lookup outage must not block shipping
+        raise HTTPException(502, "Could not verify Delhivery serviceability. Retry before booking shipment.")
+
 
 def delhivery_register_pickup(pickup: dict) -> str:
     """Delhivery only picks up from pre-registered 'client warehouses'. Register the
@@ -13457,15 +13479,16 @@ def delhivery_create_package(order_id: str, pickup_name: str, delivery: dict,
         if dims.get(src):
             shipment[dst] = str(int(dims[src]))
     # cmu/create.json takes a literal "format=json&data=<json>" body — not a JSON body.
-    body = "format=json&data=" + json.dumps({"shipments": [shipment], "pickup_location": {"name": pickup_name}})
+    body = {"format": "json", "data": json.dumps({"shipments": [shipment], "pickup_location": {"name": pickup_name}})}
     try:
-        r = requests.post(f"{DELHIVERY_BASE}/api/cmu/create.json", data=body, headers=_dlv_headers(), timeout=45)
+        headers = {**_dlv_headers(), "Content-Type": "application/x-www-form-urlencoded"}
+        r = requests.post(f"{DELHIVERY_BASE}/api/cmu/create.json", data=body, headers=headers, timeout=45)
         res = r.json() if r.content else {}
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Courier shipment creation failed: {exc}")
     pkg = ((res or {}).get("packages") or [{}])[0]
-    if pkg.get("waybill"):
-        return pkg["waybill"]
+    if r.ok and res.get("success") is True and pkg.get("status") == "Success" and pkg.get("waybill"):
+        return str(pkg["waybill"])
     raise HTTPException(status_code=502, detail=f"Courier rejected the shipment: {pkg.get('remarks') or (res or {}).get('rmk') or res}")
 
 def delhivery_label_url(awb: str) -> str:
@@ -13494,11 +13517,61 @@ def delhivery_track_status(awb: str) -> Optional[str]:
     try:
         r = requests.get(f"{DELHIVERY_BASE}/api/v1/packages/json/",
                          params={"waybill": awb}, headers=_dlv_headers(), timeout=30)
+        r.raise_for_status()
         data = (r.json() or {}).get("ShipmentData") or []
         status = (((data[0] or {}).get("Shipment") or {}).get("Status") or {}).get("Status") or ""
         return _DLV_STATUS_MAP.get(status.strip().lower())
     except Exception:
         return None
+
+
+async def ensure_delhivery_pickup(campaign: dict, creator_id: str, shipment: dict) -> dict:
+    """Schedule collection after persisting the AWB; retries never buy another label."""
+    if shipping_test_mode() or shipment.get("is_test") or shipment.get("courier_name") != "Delhivery":
+        return {}
+    if shipment.get("pickup_request_id"):
+        return {key: shipment.get(key) for key in ("pickup_request_id", "pickup_date", "pickup_time")}
+    if shipment.get("pickup_booking_unknown"):
+        return {"pickup_error": "Pickup confirmation is pending. Support must check Delhivery before retrying."}
+    if not shipment.get("pickup_location"):
+        return {"pickup_error": "Support must confirm the registered pickup warehouse for this shipment."}
+    match = await shipment_match_filter(campaign["id"], creator_id)
+    claim = await db.shipments.update_one(
+        {"$and": [match, {"pickup_requesting": {"$ne": True}},
+                  {"pickup_request_id": {"$in": [None, ""]}}, {"pickup_booking_unknown": {"$ne": True}}]},
+        {"$set": {"pickup_requesting": True}},
+    )
+    if not claim.modified_count:
+        return {"pickup_error": "Pickup scheduling is already in progress. Refresh shortly."}
+    # Default collection is the next working day at 10:00 India time.
+    india = timezone(timedelta(hours=5, minutes=30))
+    day = (datetime.now(india) + timedelta(days=1)).date()
+    if day.weekday() == 6:
+        day += timedelta(days=1)
+    payload = {"pickup_location": shipment["pickup_location"], "pickup_date": day.isoformat(),
+               "pickup_time": "10:00:00", "expected_package_count": 1}
+    update = {}
+    try:
+        response = requests.post(f"{DELHIVERY_BASE}/fm/request/new/", json=payload,
+                                 headers=_dlv_headers(), timeout=30)
+        body = response.json()
+        if not response.ok or not body.get("pickup_id"):
+            update = {"pickup_error": "Delhivery did not confirm pickup. Retry scheduling from the shipment label action or contact support."}
+        else:
+            update = {"pickup_request_id": str(body["pickup_id"]), "pickup_date": payload["pickup_date"],
+                      "pickup_time": payload["pickup_time"], "pickup_error": None}
+    except Exception:
+        # A timeout may follow an accepted request. Require reconciliation rather
+        # than creating a second pickup request blindly.
+        update = {"pickup_booking_unknown": True,
+                  "pickup_error": "Pickup confirmation is pending. Support must check Delhivery before retrying."}
+    finally:
+        await db.shipments.update_one(match, {"$set": {**update, "updated_at": now_iso()},
+                                             "$unset": {"pickup_requesting": ""}})
+    await insert_deal_system_message(campaign,
+        f"Delhivery pickup requested for {payload['pickup_date']} at 10:00 IST. Keep the labelled package ready; courier confirmation is subject to availability."
+        if update.get("pickup_request_id") else update["pickup_error"], creator_id=creator_id)
+    return update
 
 
 @api_router.post("/deals/{deal_id}/ship-label")
@@ -13520,11 +13593,14 @@ async def create_shipping_label(deal_id: str, data: ShipLabelRequest, current_us
     creator = await db.users.find_one({"id": creator_id}, {"_id": 0}) or {}
     # The creator's delivery address is NOT the brand's concern — don't block the brand on it.
     # If it isn't set yet, proceed anyway; the creator/platform completes it before dispatch.
+    require_live_shipping()
     existing = await find_shipment(campaign["id"], creator_id) or {}
+    reject_test_shipment_in_live_mode(existing)
     delivery = existing.get("delivery_address")
     creator_confirmed = bool(delivery)
     if existing.get("tracking_number"):
-        return {"message": "Label already generated", "tracking_number": existing["tracking_number"],
+        pickup = await ensure_delhivery_pickup(campaign, creator_id, existing)
+        return {"message": "Label already generated", **pickup, "tracking_number": existing["tracking_number"],
                 "courier_name": existing.get("courier_name"), "label_url": existing.get("label_url"),
                 "status": existing.get("status")}
 
@@ -13535,7 +13611,7 @@ async def create_shipping_label(deal_id: str, data: ShipLabelRequest, current_us
     await confirmed_payment(db, campaign, creator_id,
         {"description": data.description, "weight": data.weight, "dimensions": dims},
         data.pickup_address.dict(), delivery or {}, shipping_test_mode())
-    if delhivery_token():
+    if not shipping_test_mode():
         # Real Delhivery shipment — needs the creator's delivery address; a real
         # courier can't manifest a package to nowhere.
         if not delivery:
@@ -13543,12 +13619,12 @@ async def create_shipping_label(deal_id: str, data: ShipLabelRequest, current_us
         if not delhivery_pin_serviceable(delivery.get("pincode")):
             raise HTTPException(status_code=400, detail=f"Delhivery doesn't service the creator's pincode ({delivery.get('pincode')}). Contact support to arrange shipping.")
         pickup_name = delhivery_register_pickup(data.pickup_address.dict())
-        order_id = f"UGC-{campaign['id'][:8]}-{(creator_id or 'x')[:6]}-{uuid.uuid4().hex[:4]}"
+        order_id = "UGC-" + hashlib.sha256(f"{campaign['id']}~{creator_id}".encode()).hexdigest()[:32]
         tracking_number = delhivery_create_package(order_id, pickup_name, delivery, data.description, data.weight, dims)
         label_url = delhivery_label_url(tracking_number)
         courier_name = "Delhivery"
     else:
-        # Explicit test mode (or local development without a courier token).
+        # Simulation is available only when explicitly enabled.
         short = uuid.uuid4().hex[:10].upper()
         tracking_number = f"TEST{short}"
         label_url = None
@@ -13567,7 +13643,9 @@ async def create_shipping_label(deal_id: str, data: ShipLabelRequest, current_us
         "courier_name": courier_name,
         "label_url": label_url,
         "label_error": None,
-        "is_test": not bool(delhivery_token()),
+        "is_test": shipping_test_mode(),
+        "courier_tracking_url": None if shipping_test_mode() else f"https://www.delhivery.com/tracking?waybill={tracking_number}",
+        "pickup_location": None if shipping_test_mode() else pickup_name,
         "courier_status": "label_generated",
         "status": "awaiting_pickup",
         "label_generated_at": now_iso(),
@@ -13580,11 +13658,15 @@ async def create_shipping_label(deal_id: str, data: ShipLabelRequest, current_us
     await insert_deal_system_message(campaign,
                                     "Test shipment created. No real courier pickup is scheduled and no courier charge is made."
                                     if shipment_doc["is_test"] else
-                                    "The brand generated a shipping label. The product will be picked up by the courier shortly.", creator_id=creator_id)
+                                    "The brand generated a shipping label. Pickup scheduling is pending.", creator_id=creator_id)
+
+    pickup = await ensure_delhivery_pickup(campaign, creator_id, shipment_doc)
 
     # Brand-safe response: product + tracking + label, but NOT the creator's address.
     return {
         "message": "Label generated",
+        "courier_tracking_url": shipment_doc["courier_tracking_url"],
+        **pickup,
         "tracking_number": tracking_number,
         "courier_name": courier_name,
         "label_url": label_url,
@@ -13595,9 +13677,12 @@ async def create_shipping_label(deal_id: str, data: ShipLabelRequest, current_us
 async def generate_saved_shipping_label(campaign: dict, creator_id: str):
     """Manifest confirmed deal details, without exposing the recipient to the brand."""
     sh = await find_shipment_with_brand_details(campaign["id"], creator_id)
+    require_live_shipping()
+    reject_test_shipment_in_live_mode(sh)
     if sh.get("tracking_number"):
+        pickup = await ensure_delhivery_pickup(campaign, creator_id, sh)
         return {"tracking_number": sh["tracking_number"], "label_url": sh.get("label_url"),
-                "courier_name": sh.get("courier_name")}
+                "courier_name": sh.get("courier_name"), **pickup}
     if not shipping_test_mode() and not delhivery_token():
         raise HTTPException(status_code=503, detail="Delhivery is not configured on the server")
     if not sh.get("delivery_address"):
@@ -13607,7 +13692,10 @@ async def generate_saved_shipping_label(campaign: dict, creator_id: str):
     product = sh.get("product") or {}
     if not product.get("description") or not product.get("weight"):
         raise HTTPException(status_code=400, detail="The brand must submit the product description and weight first")
-    data = ShipLabelRequest(**product, pickup_address=sh["pickup_address"])
+    # Preserve the paid quote's empty dimensions when rebuilding the request.
+    # Pydantic otherwise expands {} into three null fields and changes its fingerprint.
+    data = ShipLabelRequest(**{**product, "dimensions": product.get("dimensions") or None},
+                            pickup_address=sh["pickup_address"])
     brand = await db.users.find_one({"id": campaign["business_id"]}, {"_id": 0})
     if not brand:
         raise HTTPException(status_code=400, detail="Brand account not found")
@@ -13658,6 +13746,7 @@ async def quote_deal_shipping(deal_id: str, data: ShipLabelRequest, current_user
     if campaign.get("status") in {"rejected", "cancelled", "banned", "paused", "completed"}:
         raise HTTPException(400, "This campaign is closed for shipping")
     dims = data.dimensions.dict() if data.dimensions else {}
+    require_live_shipping()
     grams = chargeable_grams(data.weight, dims)
     sh = await find_shipment(campaign["id"], creator_id) or {}
     delivery = sh.get("delivery_address") or {}
@@ -13702,7 +13791,9 @@ async def request_shipment(deal_id: str, data: ShipLabelRequest, current_user: d
     creator_confirmed = bool((await find_shipment(campaign["id"], creator_id) or {}).get("delivery_address"))
     dims = (data.dimensions.dict() if data.dimensions else {}) or {}
     from shipping_payments import pay_quote
+    require_live_shipping()
     existing = await find_shipment(campaign["id"], creator_id) or {}
+    reject_test_shipment_in_live_mode(existing)
     if existing.get("tracking_number"):
         return {"message": "Shipment already booked", "status": existing.get("status"), "shipping_charge": existing.get("shipping_charge")}
     payment = await pay_quote(db, campaign, creator_id, data.quote_id,
