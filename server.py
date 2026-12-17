@@ -2295,11 +2295,26 @@ def strip_private_fields(user_doc: dict, requester_role: Optional[str]) -> dict:
             user_doc.pop(private, None)
     return user_doc
 
+# Chat carries status updates only. Older system messages were stored with the whole
+# brief pasted in (including the brand's wallet debit), so it is cut on read.
+_BRIEF_IN_CHAT = re.compile(
+    r"\n?📋 Campaign Brief:.*?(?=\n\nLet's discuss the next steps|\Z)"
+    r"|(?<=📋 Brief received\. The work has started\.)\s.*", re.S)
+
+
+def chat_message_text(msg: dict):
+    text = msg.get("message")
+    if msg.get("sender_id") != "system" or not isinstance(text, str):
+        return text
+    return _BRIEF_IN_CHAT.sub("", text)
+
+
 def message_to_chat_item(msg: dict) -> dict:
     created_at = msg.get("created_at") or msg.get("timestamp")
     read_by = msg.get("read_by") or ([msg.get("recipient_id")] if msg.get("read") else [])
     return {
         **msg,
+        "message": chat_message_text(msg),
         "item_type": "message",
         "created_at": created_at,
         "timestamp": created_at,
@@ -3834,7 +3849,7 @@ async def build_deal_response(context: dict, viewer: dict) -> dict:
             "id": msg.get('id'),
             "sender_type": map_sender_type(msg.get('sender_id'), campaign, creator['id']),
             "sender_name": msg.get('sender_nickname') or msg.get('sender_name') or 'User',
-            "message": msg.get('message'),
+            "message": chat_message_text(msg),
             "attachment_urls": msg.get('attachment_urls', []),
             "created_at": msg.get('timestamp')
         })
@@ -3843,7 +3858,7 @@ async def build_deal_response(context: dict, viewer: dict) -> dict:
             "id": msg.get('id'),
             "sender_type": msg.get('sender_type') or map_sender_type(msg.get('sender_id'), campaign, creator['id']),
             "sender_name": msg.get('sender_name') or msg.get('sender_nickname') or 'User',
-            "message": msg.get('message'),
+            "message": chat_message_text(msg),
             "attachment_urls": msg.get('attachment_urls', []),
             "created_at": msg.get('created_at') or msg.get('timestamp')
         })
@@ -3950,7 +3965,7 @@ async def build_deal_response(context: dict, viewer: dict) -> dict:
         "my_bid": context['my_bid'],
         "shipment": normalized_shipment,
         "receipt": normalized_receipt,
-        "brief_sections": get_brief_sections(campaign),
+        "brief_sections": get_brief_sections(embedded),
         "activity_feed": activity_feed,
         "content_submission": content_submission,
         "revision_tracker": revision_tracker,
@@ -5791,7 +5806,7 @@ async def send_booking_brief(campaign_id: str, data: BookingBriefSend,
         "updated_at": now,
     }, "$unset": {"brief_draft": ""}})
 
-    await insert_deal_system_message(campaign, f"📋 Brief received. The work has started.\n\n{brief_text}", creator_id=campaign.get("selected_creator"))
+    await insert_deal_system_message(campaign, "📋 Brief received. The work has started.", creator_id=campaign.get("selected_creator"))
     await notify_user(campaign["selected_creator"], "📋 Brief received - you can start",
                       f"The brand sent the brief for '{campaign.get('title') or 'your booking'}'. The work has officially started.",
                       link="/my-deals", ntype="success", context={'campaign': campaign})
@@ -8288,6 +8303,10 @@ async def with_creator_deadline(campaign: dict, creator_id: str) -> dict:
     return campaign
 
 
+# The brief form writes these brand-only lines into brief_text.
+_BRAND_ONLY_BRIEF_LINES = re.compile(r"^[ \t]*(?:commission:[ \t]*platform\b|budget visibility:).*(?:\n|\Z)", re.I | re.M)
+
+
 async def scope_campaign_to_creator(campaign: dict, creator_id: str) -> dict:
     """What THIS creator should see of a brief with more than one hired creator.
 
@@ -8299,6 +8318,8 @@ async def scope_campaign_to_creator(campaign: dict, creator_id: str) -> dict:
     payout only. Single-creator briefs, and briefs still hiring, are returned untouched."""
     hired = selected_creator_ids(campaign)
     campaign = await with_creator_deadline(campaign, creator_id)
+    if campaign.get("brief_text"):
+        campaign = {**campaign, "brief_text": _BRAND_ONLY_BRIEF_LINES.sub("", campaign["brief_text"]).rstrip()}
     status = str(getattr(campaign.get("status"), "value", campaign.get("status")) or "")
     if len(hired) < 2 or creator_id not in hired or status not in _CREATOR_SCOPED_STATUSES:
         return campaign
@@ -8758,6 +8779,8 @@ async def get_my_bids(current_user: dict = Depends(get_current_user)):
             "submitted_at": my_bid.get('submitted_at')
         })
 
+    # Newest application first.
+    result.sort(key=lambda row: str(row["submitted_at"] or ""), reverse=True)
     return result
 
 async def hire_cost_quote(campaign, selected_bid, current_user):
@@ -8942,7 +8965,6 @@ async def select_creator(campaign_id: str, creator_id: str, current_user: dict =
 
 💰 Payment: ₹{int(selected_bid['amount']):,} has been held in escrow and will be released upon work approval.
 📅 Delivery: {str(agreed_days) + ' days' if agreed_days else 'See agreed timeline'}
-📋 Campaign Brief: {campaign.get('brief_text', 'See campaign details')}
 
 Let's discuss the next steps and get started! Feel free to ask any questions."""
     
@@ -9018,7 +9040,7 @@ You can now communicate directly with {creator_display} to coordinate the work. 
         "title": "🎉 You've been selected for a campaign!",
         "message": f"Congratulations! You've been selected for '{campaign['title']}'. Payment of ₹{int(selected_bid['amount']):,} is now in escrow.",
         "type": "success",
-        "link": "/creator-dashboard",
+        "link": f"/my-deals?campaign={campaign['id']}",
         "read": False,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "created_by": "system"
@@ -9051,7 +9073,7 @@ You can now communicate directly with {creator_display} to coordinate the work. 
             "Edited file required",
             f"For '{campaign['title']}', you'll need to deliver an edited cut as well as raw footage "
             f"for {self_edit_count} deliverable{'s' if self_edit_count > 1 else ''}.",
-            link="/creator-dashboard",
+            link=f"/my-deals?campaign={campaign['id']}",
             ntype="info",
             context={'campaign': campaign, 'creator_id': creator_id},
         )
@@ -13420,6 +13442,40 @@ def delhivery_pin_serviceable(pincode) -> bool:
         return any(str((code.get("postal_code") or {}).get("pre_paid") or "").upper() == "Y" for code in codes)
     except Exception:
         raise HTTPException(502, "Could not verify Delhivery serviceability. Retry before booking shipment.")
+
+
+# Delhivery returns state codes; the address forms store state names.
+DELHIVERY_STATES = {
+    "AN": "Andaman and Nicobar Islands", "AP": "Andhra Pradesh", "AR": "Arunachal Pradesh", "AS": "Assam",
+    "BR": "Bihar", "CG": "Chhattisgarh", "CH": "Chandigarh", "CT": "Chhattisgarh",
+    "DD": "Dadra and Nagar Haveli and Daman and Diu", "DH": "Dadra and Nagar Haveli and Daman and Diu",
+    "DN": "Dadra and Nagar Haveli and Daman and Diu", "DL": "Delhi", "GA": "Goa", "GJ": "Gujarat",
+    "HP": "Himachal Pradesh", "HR": "Haryana", "JH": "Jharkhand", "JK": "Jammu and Kashmir", "KA": "Karnataka",
+    "KL": "Kerala", "LA": "Ladakh", "LD": "Lakshadweep", "MH": "Maharashtra", "ML": "Meghalaya", "MN": "Manipur",
+    "MP": "Madhya Pradesh", "MZ": "Mizoram", "NL": "Nagaland", "OD": "Odisha", "OR": "Odisha", "PB": "Punjab",
+    "PY": "Puducherry", "RJ": "Rajasthan", "SK": "Sikkim", "TG": "Telangana", "TN": "Tamil Nadu", "TR": "Tripura",
+    "TS": "Telangana", "UK": "Uttarakhand", "UP": "Uttar Pradesh", "UT": "Uttarakhand", "WB": "West Bengal",
+}
+
+
+@api_router.get("/pincode/{pincode}")
+def lookup_pincode(pincode: str, current_user: dict = Depends(get_current_user)):
+    """City and state for an Indian pincode. 404 = no such pincode, 502/503 = lookup unavailable."""
+    if not re.fullmatch(r"[1-9][0-9]{5}", pincode):
+        raise HTTPException(400, "Enter a valid 6-digit pincode.")
+    headers = _dlv_headers()
+    try:
+        r = requests.get(f"{DELHIVERY_BASE}/c/api/pin-codes/json/",
+                         params={"filter_codes": pincode}, headers=headers, timeout=10)
+        r.raise_for_status()
+        codes = (r.json() or {}).get("delivery_codes") or []
+    except Exception:
+        raise HTTPException(502, "Could not look up this pincode right now.")
+    if not codes:
+        raise HTTPException(404, "Pincode not found.")
+    area = codes[0].get("postal_code") or {}
+    return {"city": area.get("district") or area.get("city") or "",
+            "state": DELHIVERY_STATES.get(str(area.get("state_code") or "").upper(), "")}
 
 
 def delhivery_register_pickup(pickup: dict) -> str:

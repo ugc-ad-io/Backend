@@ -3699,8 +3699,8 @@ class BackendTester:
             self.log("Selection notification not found for creator", "ERROR")
             return False
         
-        if selection_notification.get('link') != '/creator-dashboard':
-            self.log(f"Notification link should be '/creator-dashboard', got: {selection_notification.get('link')}", "ERROR")
+        if not str(selection_notification.get('link')).startswith('/my-deals?campaign='):
+            self.log(f"Notification link should open the deal, got: {selection_notification.get('link')}", "ERROR")
             return False
         
         self.log("✅ In-app notification created for creator with correct details")
