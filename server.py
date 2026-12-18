@@ -13478,6 +13478,33 @@ def lookup_pincode(pincode: str, current_user: dict = Depends(get_current_user))
             "state": DELHIVERY_STATES.get(str(area.get("state_code") or "").upper(), "")}
 
 
+def courier_phone(raw) -> str:
+    """The 10-digit mobile a rider can dial: drops a leading 0 / +91 / 0091.
+    Used only on what is sent to Delhivery - the saved address (which the shipping
+    payment is matched against) is left as it is."""
+    digits = re.sub(r"\D", "", str(raw or "")).lstrip("0")
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:].lstrip("0")
+    elif len(digits) == 13 and digits.startswith("910"):  # +91 0XXXXXXXXXX
+        digits = digits[3:]
+    return digits if len(digits) == 10 else str(raw or "").strip()
+
+
+def delhivery_update_pickup_phone(name: str, phone: str) -> None:
+    """An address Delhivery already has keeps its first phone number unless we edit it.
+    Best effort: a failed edit is logged, it must not block an already paid booking."""
+    try:
+        r = requests.post(f"{DELHIVERY_BASE}/api/backend/clientwarehouse/edit/",
+                          json={"name": name, "phone": phone}, headers=_dlv_headers(), timeout=30)
+        body = r.json() if r.content else {}
+        if r.ok and body.get("success") is not False:
+            return
+        reason = body.get("error") or r.status_code
+    except Exception as exc:
+        reason = type(exc).__name__
+    logger.warning("Delhivery kept the old phone for pickup %s: %s", name, reason)
+
+
 def delhivery_register_pickup(pickup: dict) -> str:
     """Delhivery only picks up from pre-registered 'client warehouses'. Register the
     brand's pickup address on first use. The warehouse name is a hash of the address,
@@ -13489,7 +13516,7 @@ def delhivery_register_pickup(pickup: dict) -> str:
     payload = {
         "name": name,
         "email": "ops@ugcad.io",
-        "phone": str(pickup.get("phone") or ""),
+        "phone": courier_phone(pickup.get("phone")),
         "address": address,
         "city": pickup.get("city") or "",
         "state": pickup.get("state") or "",
@@ -13510,6 +13537,7 @@ def delhivery_register_pickup(pickup: dict) -> str:
     if r.ok and body.get("success"):
         return name
     if "already" in json.dumps(body).lower():
+        delhivery_update_pickup_phone(name, payload["phone"])
         return name
     raise HTTPException(status_code=502, detail=f"Courier rejected the pickup address: {body.get('error') or body}")
 
@@ -13523,7 +13551,7 @@ def delhivery_create_package(order_id: str, pickup_name: str, delivery: dict,
         "city": delivery.get("city") or "",
         "state": delivery.get("state") or "",
         "country": delivery.get("country") or "India",
-        "phone": str(delivery.get("phone") or ""),
+        "phone": courier_phone(delivery.get("phone")),
         "order": order_id,
         "payment_mode": "Prepaid",
         "shipping_mode": "Surface",
