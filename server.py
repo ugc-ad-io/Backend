@@ -278,14 +278,14 @@ SIGNUP_PHONE_LEN = {"+91": 10, "+1": 10, "+44": 10, "+61": 9}
 
 def normalize_signup_phone(raw: str, dial_code: str) -> str:
     """Return the digits-only national number, or raise 400 if it can't be one."""
-    digits = re.sub(r"\D", "", str(raw or ""))
+    digits = re.sub(r"\D", "", str(raw or "")).lstrip("0")  # a leading 0 is not part of the number
     cc = re.sub(r"\D", "", str(dial_code or ""))
     expected = SIGNUP_PHONE_LEN.get(dial_code)
     # A pasted international number ("+91 9406879532") arrives with the country
     # code merged in. Drop it, but only when the result is otherwise too long, so
     # a legitimate number that happens to start with "91" is left alone.
     if cc and digits.startswith(cc) and len(digits) > (expected or 10):
-        digits = digits[len(cc):]
+        digits = digits[len(cc):].lstrip("0")
     if not digits:
         raise HTTPException(status_code=400, detail="Mobile number is required")
     if expected is not None:
@@ -13490,6 +13490,12 @@ def courier_phone(raw) -> str:
     return digits if len(digits) == 10 else str(raw or "").strip()
 
 
+def require_dialable_phone(raw) -> None:
+    """Refuse a number the courier can't call, e.g. 0940687953 (a 0 took the last digit's place)."""
+    if not re.fullmatch(r"[1-9]\d{9}", courier_phone(raw)):
+        raise HTTPException(422, "Enter the full 10-digit mobile number, without a 0 in front.")
+
+
 def delhivery_update_pickup_phone(name: str, phone: str) -> None:
     """An address Delhivery already has keeps its first phone number unless we edit it.
     Best effort: a failed edit is logged, it must not block an already paid booking."""
@@ -13843,6 +13849,7 @@ async def quote_deal_shipping(deal_id: str, data: ShipLabelRequest, current_user
         raise HTTPException(503, "Shipping estimate unavailable: no Delhivery API key is configured. Please contact support before confirming shipment.")
     if not re.fullmatch(r"\d{6}", str(data.pickup_address.pincode)) or not re.fullmatch(r"\d{6}", str(delivery.get("pincode"))):
         raise HTTPException(422, "Valid pickup and delivery pincodes are required for a shipping quote")
+    require_dialable_phone(data.pickup_address.phone)
     try:
         response = requests.get(f"{DELHIVERY_BASE}/api/kinko/v1/invoice/charges/.json",
             params={"md": "S", "ss": "Delivered", "o_pin": data.pickup_address.pincode,
@@ -14488,6 +14495,7 @@ async def save_shipping_address(data: ShippingAddressSubmit, current_user: dict 
     Stored on the user's profile.address - the admin shipping queue reads it from there.
     When both parties' addresses are present, the deal is flagged ready-to-dispatch
     and the ops team is notified to print a label and ship it."""
+    require_dialable_phone(data.phone)
     if data.campaign_id:
         campaign = await find_campaign_by_any_id(data.campaign_id)
         if not campaign:

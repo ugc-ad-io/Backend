@@ -38,3 +38,17 @@ def test_known_pickup_gets_the_corrected_phone_and_never_blocks_booking(monkeypa
     name = server.delhivery_register_pickup(PICKUP)
     assert post.call_args.args[0].endswith('/api/backend/clientwarehouse/edit/')
     assert post.call_args.kwargs['json'] == {'name': name, 'phone': '8815791234'}
+
+
+@pytest.mark.parametrize('raw', ['8815791234', '08815791234', '+91 88157 91234'])
+def test_complete_numbers_are_accepted(raw):
+    server.require_dialable_phone(raw)
+    assert server.normalize_signup_phone(raw, '+91') == '8815791234'
+
+
+@pytest.mark.parametrize('raw', ['0940687953', '940687953', '', None])
+def test_a_number_missing_its_last_digit_is_refused(raw):
+    for check in (server.require_dialable_phone, lambda v: server.normalize_signup_phone(v, '+91')):
+        with pytest.raises(server.HTTPException) as error:
+            check(raw)
+        assert error.value.status_code in (400, 422)
