@@ -17,7 +17,7 @@ def test_test_mode_blocks_real_courier_calls_even_with_live_token(monkeypatch):
     assert server.delhivery_token() == ''
     with pytest.raises(HTTPException):
         server._dlv_headers()
-    assert server.delhivery_track_status('EXISTING-LIVE-AWB') is None
+    assert server.delhivery_track('EXISTING-LIVE-AWB') == {}
     with pytest.raises(HTTPException):
         server.delhivery_register_pickup({'line1': 'Test address'})
     with pytest.raises(HTTPException):

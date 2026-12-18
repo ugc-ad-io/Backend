@@ -6916,7 +6916,8 @@ async def upload_profile_banner(file: UploadFile = File(...), current_user: dict
         raise HTTPException(status_code=400, detail="Only image files are allowed for banners")
 
     file_ext = Path(file.filename).suffix
-    unique_filename = f"banner_{current_user['id']}{file_ext}"
+    # A new name per upload: reusing one kept the same URL, so browsers went on showing the old banner.
+    unique_filename = f"banner_{current_user['id']}_{uuid.uuid4().hex[:12]}{file_ext}"
 
     try:
         content = await file.read()
@@ -12487,6 +12488,8 @@ async def get_single_deal(deal_id: str, current_user: dict = Depends(get_current
     if current_user.get("role") == UserRole.CREATOR and context["campaign"].get("status") in [
             CampaignStatus.DRAFT, CampaignStatus.PENDING_APPROVAL, CampaignStatus.REJECTED]:
         raise HTTPException(status_code=404, detail="Deal not found")
+    if context.get("shipment"):
+        await sync_courier(context["campaign"]["id"], context["creator"]["id"], context["shipment"])
     return await build_deal_response(context, current_user)
 
 
@@ -13463,19 +13466,28 @@ def lookup_pincode(pincode: str, current_user: dict = Depends(get_current_user))
     """City and state for an Indian pincode. 404 = no such pincode, 502/503 = lookup unavailable."""
     if not re.fullmatch(r"[1-9][0-9]{5}", pincode):
         raise HTTPException(400, "Enter a valid 6-digit pincode.")
-    headers = _dlv_headers()
     try:
         r = requests.get(f"{DELHIVERY_BASE}/c/api/pin-codes/json/",
-                         params={"filter_codes": pincode}, headers=headers, timeout=10)
+                         params={"filter_codes": pincode}, headers=_dlv_headers(), timeout=10)
         r.raise_for_status()
-        codes = (r.json() or {}).get("delivery_codes") or []
+        area = r.json()["delivery_codes"][0]["postal_code"]
+        found = {"city": area.get("district") or area.get("city") or "",
+                 "state": DELHIVERY_STATES.get(str(area.get("state_code") or "").upper(), "")}
+        if found["city"] and found["state"]:
+            return found
+    except Exception:
+        pass  # Delhivery is down, or does not serve this pincode: India Post knows them all
+    try:
+        # India Post drops python-requests' default User-Agent without an answer.
+        r = requests.get(f"https://api.postalpincode.in/pincode/{pincode}", timeout=10,
+                         headers={"User-Agent": "pincode-lookup/1.0"})
+        r.raise_for_status()
+        offices = r.json()[0].get("PostOffice")
     except Exception:
         raise HTTPException(502, "Could not look up this pincode right now.")
-    if not codes:
+    if not offices:
         raise HTTPException(404, "Pincode not found.")
-    area = codes[0].get("postal_code") or {}
-    return {"city": area.get("district") or area.get("city") or "",
-            "state": DELHIVERY_STATES.get(str(area.get("state_code") or "").upper(), "")}
+    return {"city": offices[0].get("District") or "", "state": offices[0].get("State") or ""}
 
 
 def courier_phone(raw) -> str:
@@ -13603,16 +13615,51 @@ _DLV_STATUS_MAP = {
     "lost": "lost",
 }
 
-def delhivery_track_status(awb: str) -> Optional[str]:
+def _dlv_day(value) -> Optional[str]:
+    """A Delhivery date as the end of that day in India, or None when there isn't one."""
+    try:
+        return f"{datetime.fromisoformat(str(value or '')[:10]).date()}T23:59:59+05:30"
+    except ValueError:
+        return None
+
+
+def delhivery_track(awb: str) -> dict:
+    """{"status", "expected"} for a waybill, each None when unknown. {} when the lookup failed."""
     try:
         r = requests.get(f"{DELHIVERY_BASE}/api/v1/packages/json/",
-                         params={"waybill": awb}, headers=_dlv_headers(), timeout=30)
+                         params={"waybill": awb}, headers=_dlv_headers(), timeout=10)
         r.raise_for_status()
-        data = (r.json() or {}).get("ShipmentData") or []
-        status = (((data[0] or {}).get("Shipment") or {}).get("Status") or {}).get("Status") or ""
-        return _DLV_STATUS_MAP.get(status.strip().lower())
+        package = (r.json()["ShipmentData"][0] or {}).get("Shipment") or {}
+        status = (package.get("Status") or {}).get("Status") or ""
+        return {"status": _DLV_STATUS_MAP.get(status.strip().lower()),
+                "expected": _dlv_day(package.get("ExpectedDeliveryDate")) or _dlv_day(package.get("PromisedDeliveryDate"))}
     except Exception:
-        return None
+        return {}
+
+
+async def sync_courier(campaign_id: str, creator_id: Optional[str], shipment: Optional[dict]) -> None:
+    """Refresh a live Delhivery shipment (in the DB and in `shipment`) when someone opens it,
+    at most once per 30 minutes.
+    ponytail: view-triggered polling; move to a scheduled job if brands complain
+    that statuses lag while nobody is looking."""
+    if not shipment or shipping_test_mode() or shipment.get("courier_name") != "Delhivery" or not shipment.get("tracking_number") \
+            or shipment.get("status") in ("delivered", "received", "returned", "lost"):
+        return
+    stale_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
+    if (shipment.get("courier_synced_at") or "") >= stale_cutoff:
+        return
+    live = await asyncio.to_thread(delhivery_track, shipment["tracking_number"])
+    update = {"courier_synced_at": now_iso()}
+    if live.get("expected"):
+        update.update({"expected_delivery": live["expected"], "expected_delivery_at": live["expected"]})
+    if live.get("status") and live["status"] != shipment.get("status"):
+        update.update({"status": live["status"], "courier_status": live["status"], "updated_at": now_iso()})
+        if live["status"] == "delivered":
+            update["delivered_at"] = now_iso()
+    # Matching the old status too: a "received" saved while we waited on Delhivery must not be undone.
+    await db.shipments.update_one({**await shipment_match_filter(campaign_id, creator_id), "status": shipment.get("status")},
+                                  {"$set": update})
+    shipment.update(update)
 
 
 async def ensure_delhivery_pickup(campaign: dict, creator_id: str, shipment: dict) -> dict:
@@ -14466,23 +14513,7 @@ async def get_shipment(campaign_id: str, creator_id: Optional[str] = None, curre
     if not shipment:
         raise HTTPException(status_code=404, detail="Shipment not found")
 
-    # Lazy courier sync — no cron needed: refresh a live Delhivery status when
-    # someone actually opens the shipment, at most once per 30 minutes.
-    # ponytail: view-triggered polling; move to a scheduled job if brands complain
-    # that statuses lag while nobody is looking.
-    if not shipping_test_mode() and shipment.get("courier_name") == "Delhivery" and shipment.get("tracking_number") \
-            and shipment.get("status") not in ("delivered", "received", "returned", "lost"):
-        last_sync = shipment.get("courier_synced_at") or ""
-        stale_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
-        if not last_sync or last_sync < stale_cutoff:
-            live_status = delhivery_track_status(shipment["tracking_number"])
-            sync_update = {"courier_synced_at": now_iso()}
-            if live_status and live_status != shipment.get("status"):
-                sync_update.update({"status": live_status, "courier_status": live_status, "updated_at": now_iso()})
-                if live_status == "delivered":
-                    sync_update["delivered_at"] = now_iso()
-            await db.shipments.update_one(await shipment_match_filter(campaign_id, target_creator_id), {"$set": sync_update})
-            shipment.update(sync_update)
+    await sync_courier(campaign_id, target_creator_id, shipment)
 
     # The creator's delivery address is ops-only — never expose it to the brand.
     shipment.pop("delivery_address", None)

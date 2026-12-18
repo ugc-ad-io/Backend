@@ -56,7 +56,7 @@ def test_pincode_lookup(monkeypatch):
     reply.json.return_value = {'delivery_codes': [{'postal_code': {'district': 'Thane', 'city': 'Navi Mumbai', 'state_code': 'MH'}}]}
     pin_api(monkeypatch, return_value=reply)
     assert server.lookup_pincode('400701', CREATOR) == {'city': 'Thane', 'state': 'Maharashtra'}
-    reply.json.return_value = {'delivery_codes': []}
+    reply.json.side_effect = lambda: [{'PostOffice': None}]   # unknown to Delhivery and India Post
     for pin, code in [('999999', 404), ('12ab', 400)]:
         with pytest.raises(HTTPException) as err:
             server.lookup_pincode(pin, CREATOR)
