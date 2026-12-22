@@ -81,6 +81,24 @@ def env(monkeypatch):
     loop.close()
 
 
+def test_delivered_courier_status_reaches_only_that_creators_recent_activity(env):
+    env.run(env.db.campaigns.update_one({'id': 'mc1'}, {'$set': {'requires_shipment': True}}))
+    env.run(env.db.shipments.insert_one({'campaign_id': 'mc1', 'creator_id': env.a,
+        'status': 'delivered', 'courier_status': 'delivered', 'courier_name': 'Delhivery',
+        'tracking_number': '123', 'delivered_at': '2026-12-22T12:15:00+05:30'}))
+    for i in range(7):
+        env.run(env.db.deal_activity.insert_one({'id': f'label-{i}', 'campaign_id': 'mc1', 'creator_id': env.a,
+            'event_type': 'label_generated', 'timestamp': '2026-12-17T12:00:00Z', 'message': 'Awaiting pickup.'}))
+    response = env.call('GET', f'/deals/{env.deal_id(env.a)}/detail', env.a_t)
+    assert response.status_code == 200, response.text
+    deal = response.json()
+    assert deal['shipment']['courier_status'] == 'delivered'
+    assert deal['activity_feed'][0]['event_type'] == 'delivered'
+    assert deal['activity_feed'][0]['timestamp'] == '2026-12-22T12:15:00+05:30'
+    other = env.call('GET', f'/deals/{env.deal_id(env.b)}/detail', env.b_t).json()
+    assert not any(event['event_type'] == 'delivered' for event in other['activity_feed'])
+
+
 # ------------------------------------------------------------------ a dispute belongs to ONE creator
 def test_brand_hiring_hold_keeps_existing_creator_approval_and_payment_available(env):
     # These are fresh submissions, so the automatic review deadline has not passed.

@@ -3793,6 +3793,26 @@ async def require_shipping_unlocked(campaign: dict):
         raise HTTPException(status_code=409, detail='Accept the deal terms before arranging shipment or confirming a delivery address.')
 
 
+def shipment_activity_feed(activity: list, shipment: dict, campaign_id: str, creator_id: str) -> list:
+    """Include courier milestones even for shipments delivered before activity logging."""
+    feed = list(activity)
+    status = shipment.get('courier_status') or shipment.get('status')
+    if status in ('shipped', 'in_transit', 'delivered', 'received'):
+        delivered = status in ('delivered', 'received')
+        event_type = 'delivered' if delivered else 'shipment_in_transit' if status == 'in_transit' else 'shipment_dispatched'
+        timestamp = (shipment.get('delivered_at') if delivered else shipment.get('shipped_at')) or shipment.get('updated_at')
+        if timestamp and not any(event.get('event_type') == event_type for event in feed):
+            feed.append({
+                'id': f'{campaign_id}-{creator_id}-{event_type}',
+                'timestamp': timestamp,
+                'actor_type': 'system',
+                'actor_name': shipment.get('courier_name') or 'Courier',
+                'event_type': event_type,
+                'message': 'The courier has delivered the product.' if delivered else 'The product is in transit.' if status == 'in_transit' else 'The product has been dispatched.',
+            })
+    return sorted(feed, key=lambda event: parse_iso(event.get('timestamp')) or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+
+
 async def build_deal_response(context: dict, viewer: dict) -> dict:
     campaign = context['campaign']
     creator = context['creator']
@@ -3910,6 +3930,8 @@ async def build_deal_response(context: dict, viewer: dict) -> dict:
                 "event_type": "payment_released",
                 "message": "Payment was released."
             })
+
+    activity_feed = shipment_activity_feed(activity_feed, context.get('shipment') or {}, campaign['id'], creator['id'])
 
     # The creator's own deal embeds the brief; on a multi-creator brief the shared
     # status / work_submission describe whoever acted last, so show this creator's own.
@@ -13630,8 +13652,19 @@ def delhivery_track(awb: str) -> dict:
                          params={"waybill": awb}, headers=_dlv_headers(), timeout=10)
         r.raise_for_status()
         package = (r.json()["ShipmentData"][0] or {}).get("Shipment") or {}
-        status = (package.get("Status") or {}).get("Status") or ""
+        status_info = package.get("Status") or {}
+        status = status_info.get("Status") or ""
+        delivered_at = None
+        if status.strip().lower() == 'delivered':
+            try:
+                delivered = datetime.fromisoformat(str(package.get('DeliveredDate') or status_info.get('StatusDateTime') or '').replace('Z', '+00:00'))
+                if delivered.tzinfo is None:
+                    delivered = delivered.replace(tzinfo=timezone(timedelta(hours=5, minutes=30)))
+                delivered_at = delivered.isoformat()
+            except ValueError:
+                pass
         return {"status": _DLV_STATUS_MAP.get(status.strip().lower()),
+                "delivered_at": delivered_at,
                 "expected": _dlv_day(package.get("ExpectedDeliveryDate")) or _dlv_day(package.get("PromisedDeliveryDate"))}
     except Exception:
         return {}
@@ -13639,13 +13672,13 @@ def delhivery_track(awb: str) -> dict:
 
 async def sync_courier(campaign_id: str, creator_id: Optional[str], shipment: Optional[dict]) -> None:
     """Refresh a live Delhivery shipment (in the DB and in `shipment`) when someone opens it,
-    at most once per 30 minutes.
+    at most once per 2 minutes.
     ponytail: view-triggered polling; move to a scheduled job if brands complain
     that statuses lag while nobody is looking."""
     if not shipment or shipping_test_mode() or shipment.get("courier_name") != "Delhivery" or not shipment.get("tracking_number") \
             or shipment.get("status") in ("delivered", "received", "returned", "lost"):
         return
-    stale_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
+    stale_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
     if (shipment.get("courier_synced_at") or "") >= stale_cutoff:
         return
     live = await asyncio.to_thread(delhivery_track, shipment["tracking_number"])
@@ -13655,10 +13688,18 @@ async def sync_courier(campaign_id: str, creator_id: Optional[str], shipment: Op
     if live.get("status") and live["status"] != shipment.get("status"):
         update.update({"status": live["status"], "courier_status": live["status"], "updated_at": now_iso()})
         if live["status"] == "delivered":
-            update["delivered_at"] = now_iso()
+            update["delivered_at"] = live.get('delivered_at') or now_iso()
+        elif live['status'] in ('shipped', 'in_transit') and not shipment.get('shipped_at'):
+            update['shipped_at'] = now_iso()
     # Matching the old status too: a "received" saved while we waited on Delhivery must not be undone.
-    await db.shipments.update_one({**await shipment_match_filter(campaign_id, creator_id), "status": shipment.get("status")},
-                                  {"$set": update})
+    match = await shipment_match_filter(campaign_id, creator_id)
+    result = await db.shipments.update_one({**match, "status": shipment.get("status")}, {"$set": update})
+    if result.matched_count == 0:
+        # A receipt or another refresh won the race. Return the saved state too.
+        saved = await db.shipments.find_one(match, {"_id": 0})
+        if saved:
+            shipment.update(saved)
+        return
     shipment.update(update)
 
 
