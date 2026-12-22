@@ -31,10 +31,10 @@ async def test_creator_brief_hides_the_brand_fee_without_changing_the_brand_copy
     monkeypatch.setattr(server, 'db', AsyncMongoMockClient()['qa'])
     campaign = {'id': 'c', 'status': 'active', 'brief_text': BRIEF}
     scoped = await server.scope_campaign_to_creator(campaign, 'creator')
-    assert scoped['brief_text'] == 'Product: Serum\n\nMust include: product\nBudget: fixed Rs. 1222'
+    assert scoped['brief_text'] == 'Product: Serum\n\nMust include: product'
     assert campaign['brief_text'] == BRIEF
     own = await server.scope_campaign_to_creator({'id': 'c', 'brief_text': 'Commission: earn 5% per sale'}, 'creator')
-    assert own['brief_text'] == 'Commission: earn 5% per sale'
+    assert own['brief_text'] == ''
 
 
 @pytest.mark.asyncio

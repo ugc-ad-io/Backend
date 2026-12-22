@@ -2304,9 +2304,13 @@ _BRIEF_IN_CHAT = re.compile(
 
 def chat_message_text(msg: dict):
     text = msg.get("message")
-    if msg.get("sender_id") != "system" or not isinstance(text, str):
+    if not (msg.get("sender_id") == "system" or msg.get("sender_type") == "system" or msg.get("system_message")) or not isinstance(text, str):
         return text
-    return _BRIEF_IN_CHAT.sub("", text)
+    text = _BRIEF_IN_CHAT.sub("", text)
+    # Some historical messages have no clipboard prefix or only sender_type.
+    text = re.sub(r"\n?[^\S\n]*Campaign Brief:.*?(?=\n\nLet's discuss the next steps|\Z)", "", text, flags=re.S | re.I)
+    text = re.sub(r"(?<=Brief received. The work has started.)\s.*", "", text, flags=re.S)
+    return text.rstrip()
 
 
 def message_to_chat_item(msg: dict) -> dict:
@@ -3254,7 +3258,7 @@ def get_required_assets(campaign: dict) -> dict:
         )
     }
 
-def get_brief_sections(campaign: dict) -> List[dict]:
+def get_brief_sections(campaign: dict, creator_view: bool = False) -> List[dict]:
     brief_text = campaign.get('brief_text') or ''
     budget_text = f"Budget: {campaign.get('budget_min', 0)} - {campaign.get('budget_max', 0)} INR"
     objectives = campaign.get('objectives') or []
@@ -3271,6 +3275,10 @@ def get_brief_sections(campaign: dict) -> List[dict]:
     ]
     sections, seen = [], set()
     for title, content in fields:
+        if creator_view:
+            content = creator_brief_text(content)
+            if title == 'Timeline & Budget':
+                title = 'Timeline'
         key = ' '.join(str(content or '').split()).casefold()
         if key and key not in seen:
             sections.append({"title": title, "content": content})
@@ -3987,7 +3995,7 @@ async def build_deal_response(context: dict, viewer: dict) -> dict:
         "my_bid": context['my_bid'],
         "shipment": normalized_shipment,
         "receipt": normalized_receipt,
-        "brief_sections": get_brief_sections(embedded),
+        "brief_sections": get_brief_sections(embedded, creator_view=viewer.get('role') == UserRole.CREATOR),
         "activity_feed": activity_feed,
         "content_submission": content_submission,
         "revision_tracker": revision_tracker,
@@ -8327,7 +8335,16 @@ async def with_creator_deadline(campaign: dict, creator_id: str) -> dict:
 
 
 # The brief form writes these brand-only lines into brief_text.
-_BRAND_ONLY_BRIEF_LINES = re.compile(r"^[ \t]*(?:commission:[ \t]*platform\b|budget visibility:).*(?:\n|\Z)", re.I | re.M)
+def creator_brief_text(text):
+    hidden = False
+    lines = []
+    for line in str(text or '').splitlines():
+        label = re.match(r"^\s*([A-Za-z][^:]{0,40}):", line)
+        if label:
+            hidden = bool(re.fullmatch(r"budget(?: visibility)?|commission|platform fee|total wallet debit", label[1].strip(), re.I))
+        if not hidden:
+            lines.append(line)
+    return '\n'.join(lines).rstrip()
 
 
 async def scope_campaign_to_creator(campaign: dict, creator_id: str) -> dict:
@@ -8341,8 +8358,8 @@ async def scope_campaign_to_creator(campaign: dict, creator_id: str) -> dict:
     payout only. Single-creator briefs, and briefs still hiring, are returned untouched."""
     hired = selected_creator_ids(campaign)
     campaign = await with_creator_deadline(campaign, creator_id)
-    if campaign.get("brief_text"):
-        campaign = {**campaign, "brief_text": _BRAND_ONLY_BRIEF_LINES.sub("", campaign["brief_text"]).rstrip()}
+    campaign = {**campaign, **{key: creator_brief_text(campaign[key]) for key in
+        ('brief_text', 'campaign_basics', 'timeline_budget', 'review_summary') if campaign.get(key)}}
     status = str(getattr(campaign.get("status"), "value", campaign.get("status")) or "")
     if len(hired) < 2 or creator_id not in hired or status not in _CREATOR_SCOPED_STATUSES:
         return campaign
