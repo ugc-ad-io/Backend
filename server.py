@@ -1039,6 +1039,13 @@ async def get_current_user(request: Request, credentials: HTTPAuthorizationCrede
             stamp = now_iso()
             await db.users.update_one({"id": user["id"]}, {"$set": {"sales_last_seen_at": stamp}})
             user["sales_last_seen_at"] = stamp
+    if user.get("role") == UserRole.CREATOR:
+        # Any signed-in request from the website or app counts as being active; drives the brand-side
+        # "Super active" / "Active" tags. One write per creator per hour at most.
+        if (user.get("last_active_at") or "") < (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat():
+            stamp = now_iso()
+            await db.users.update_one({"id": user["id"]}, {"$set": {"last_active_at": stamp}})
+            user["last_active_at"] = stamp
     delegated_admin_id = payload.get("delegated_admin_id")
     if delegated_admin_id:
         admin = await db.users.find_one({"id": delegated_admin_id}, {"_id": 0})
@@ -4772,6 +4779,17 @@ def _positive_days(*values) -> Optional[int]:
     return None
 
 
+def creator_activity_tag(creator: dict, now: Optional[datetime] = None) -> str:
+    """'super_active' if the creator was seen in the last 7 days, 'active' within 30, else ''."""
+    seen = parse_iso(creator.get("last_active_at"))
+    if not seen:
+        return ""
+    age = (now or datetime.now(timezone.utc)) - seen
+    if age <= timedelta(days=7):
+        return "super_active"
+    return "active" if age <= timedelta(days=30) else ""
+
+
 def creator_directory_public_view(creator: dict, deliverables_completed: int) -> dict:
     profile = creator.get("profile") or {}
     portfolio_preview = ""
@@ -4825,6 +4843,8 @@ def creator_directory_public_view(creator: dict, deliverables_completed: int) ->
         "kyc_verified": bool(creator.get("kyc_verified")),
         # Picked by the UGCad team (admin switch). Drives the brand side "Meet Creators Approved by Our UGCAD Team" collection.
         "ugcad_approved": bool(creator.get("ugcad_approved")),
+        # Only the tag leaves the backend, never the timestamp.
+        "activity_tag": creator_activity_tag(creator),
         "name": display_name,
         "nickname": creator.get("nickname") or "",
         "profile_photo": photos[0] if photos else "",
