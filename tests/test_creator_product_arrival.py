@@ -40,7 +40,7 @@ async def test_delivery_or_confirmed_receipt_enables_damage_reporting(monkeypatc
         'campaign': campaign, 'creator': {'id': 'a'}, 'shipment': shipment, 'receipt': receipt}))
     monkeypatch.setattr(server, 'insert_deal_activity', AsyncMock())
     monkeypatch.setattr(server, 'insert_deal_system_message', AsyncMock())
-    await server.report_deal_damage('c:a', SimpleNamespace(message='Broken', attachment_urls=[]), {'id': 'a', 'role': 'creator'})
+    await server.report_deal_damage('c:a', SimpleNamespace(message='Broken', attachment_urls=['/uploads/broken.mp4']), {'id': 'a', 'role': 'creator'})
     assert await db.deal_action_cards.count_documents({'type': 'damage_report', 'creator_id': 'a'}) == 1
 
 

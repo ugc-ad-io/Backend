@@ -775,6 +775,18 @@ class DealIssueSubmit(BaseModel):
     message: Optional[str] = None
     attachment_urls: List[str] = []
 
+class ReturnRequestSubmit(BaseModel):
+    message: Optional[str] = None
+
+class ReturnResolveSubmit(BaseModel):
+    outcome: str  # "replace" | "refund"
+    message: Optional[str] = None
+
+class ReturnShipSubmit(BaseModel):
+    courier_name: str
+    tracking_id: str
+    attachment_urls: List[str] = []
+
 class DisputeCreate(BaseModel):
     dispute_type: str          # PRD 9.3 dropdown
     description: str           # 100-1000 chars
@@ -1493,6 +1505,7 @@ ACTION_CARD_TYPES = {
     "revision_request",
     "milestone_update",
     "damage_report",
+    "return_request",
     "escalate_to_admin",
     "raise_dispute"
 }
@@ -12637,6 +12650,14 @@ async def create_issue_action(deal_id: str, current_user: dict, issue_type: str,
     context = await get_deal_context(deal_id, current_user)
     if issue_type == 'damage_report':
         require_product_arrival(context)
+        # Proof is a video. The unboxing video the creator already uploaded counts, so older
+        # app builds that report right after "Mark received" keep working.
+        proof = (context.get('receipt') or {}).get('unboxing_video_url') or (context.get('shipment') or {}).get('unboxing_video')
+        urls = list(payload.attachment_urls or [])
+        if not any(get_attachment_kind(None, str(u).split('?')[0]) == "video" for u in urls + ([proof] if proof else [])):
+            raise HTTPException(status_code=400, detail="Upload a video showing the damaged or wrong product to report it. The brand and UGCad review it as proof.")
+        if proof and proof not in urls:
+            payload.attachment_urls = urls + [proof]
     campaign = context['campaign']
     card = {
         "id": str(uuid.uuid4()),
@@ -12708,6 +12729,125 @@ async def report_deal_damage(deal_id: str, data: DealIssueSubmit, current_user: 
     if current_user['role'] != UserRole.CREATOR:
         raise HTTPException(status_code=403, detail="Only creators can report damage")
     return await create_issue_action(deal_id, current_user, "damage_report", "Damage report created", data.message or "Damaged or wrong product was reported.", data)
+
+
+# --- Return flow: brand asks for the damaged product back -> creator ships it and enters
+# tracking -> brand confirms it arrived. One "return_request" card per deal carries the
+# state (requested -> shipped -> received); it never changes compute_deal_state, so the
+# damage report stays open until admin/brand resolves it as before.
+async def _return_context(deal_id: str, current_user: dict, creator_side: bool):
+    context = await get_deal_context(deal_id, current_user)
+    is_creator = current_user.get('role') == UserRole.CREATOR
+    if is_creator != creator_side:
+        raise HTTPException(status_code=403, detail="Only the creator can do this" if creator_side else "Only the brand can do this")
+    scope = {"campaign_id": context['campaign']['id'], "creator_id": context['creator']['id']}
+    card = await db.deal_action_cards.find_one({**scope, "type": "return_request"}, {"_id": 0}, sort=[("created_at", -1)])
+    return context, scope, card
+
+async def _return_step(context: dict, current_user: dict, event: str, text: str, notify_id: str, link: str, title: str):
+    campaign = context['campaign']
+    sender = map_sender_type(current_user['id'], campaign, context['creator']['id'], current_user.get('role'))
+    await insert_deal_activity(campaign, sender, current_user.get('nickname', 'User'), event, text, creator_id=context['creator']['id'])
+    await insert_deal_system_message(campaign, text, creator_id=context['creator']['id'])
+    if notify_id:
+        await notify_user(notify_id, title, text, link=link, ntype="warning")
+
+@api_router.post("/deals/{deal_id}/return/request")
+async def request_deal_return(deal_id: str, data: ReturnRequestSubmit, current_user: dict = Depends(get_current_user)):
+    if current_user.get('role') == UserRole.CREATOR:
+        raise HTTPException(status_code=403, detail="Only the brand can ask for the product to be returned")
+    context = await get_deal_context(deal_id, current_user)
+    campaign = context['campaign']
+    scope = {"campaign_id": campaign['id'], "creator_id": context['creator']['id']}
+    if not await db.deal_action_cards.find_one({**scope, "type": "damage_report", "status": "open"}):
+        raise HTTPException(status_code=409, detail="A return can only be requested after the creator reports a damaged or wrong product.")
+    if await db.deal_action_cards.find_one({**scope, "type": "return_request", "$or": [{"status": {"$in": ["requested", "shipped"]}}, {"status": "received", "resolution": {"$exists": False}}]}):
+        raise HTTPException(status_code=409, detail="A return is already in progress for this deal.")
+    card = {
+        "id": str(uuid.uuid4()), "deal_id": person_deal_id(campaign, context['creator']['id']),
+        **scope, "type": "return_request", "title": "Return requested", "status": "requested",
+        "created_at": now_iso(), "created_by": current_user['id'],
+        "message": (data.message or "").strip() or "The brand asked for the product to be sent back.",
+        "attachment_urls": [],
+    }
+    await db.deal_action_cards.insert_one(card)
+    await _return_step(context, current_user, "return_requested", f"Return requested: {card['message']}",
+                       context['creator']['id'], "/my-deals", "Return requested for your order")
+    return {"message": "Return requested", "action_card": {k: v for k, v in card.items() if k != "_id"}}
+
+@api_router.post("/deals/{deal_id}/return/ship")
+async def ship_deal_return(deal_id: str, data: ReturnShipSubmit, current_user: dict = Depends(get_current_user)):
+    context, scope, card = await _return_context(deal_id, current_user, creator_side=True)
+    if not card or card.get('status') != 'requested':
+        raise HTTPException(status_code=409, detail="There is no return waiting for you to ship.")
+    courier, tracking = data.courier_name.strip(), data.tracking_id.strip()
+    if not courier or not tracking:
+        raise HTTPException(status_code=400, detail="Enter the courier name and tracking ID.")
+    await db.deal_action_cards.update_one({"id": card['id']}, {"$set": {
+        "status": "shipped", "courier_name": courier, "tracking_id": tracking,
+        "shipped_at": now_iso(), "attachment_urls": data.attachment_urls}})
+    campaign = context['campaign']
+    await _return_step(context, current_user, "return_shipped", f"Creator shipped the product back via {courier}, tracking {tracking}.",
+                       campaign.get('business_id'), f"/dashboard/business/campaign/{campaign['id']}?creator={context['creator']['id']}", "Product is on its way back")
+    return {"message": "Return marked as shipped"}
+
+@api_router.post("/deals/{deal_id}/return/received")
+async def receive_deal_return(deal_id: str, current_user: dict = Depends(get_current_user)):
+    context, scope, card = await _return_context(deal_id, current_user, creator_side=False)
+    if not card or card.get('status') != 'shipped':
+        raise HTTPException(status_code=409, detail="The creator has not shipped a return yet.")
+    await db.deal_action_cards.update_one({"id": card['id']}, {"$set": {"status": "received", "received_at": now_iso()}})
+    await _return_step(context, current_user, "return_received", "The brand confirmed the returned product arrived.",
+                       context['creator']['id'], "/my-deals", "Return received by the brand")
+    return {"message": "Return confirmed"}
+
+@api_router.post("/deals/{deal_id}/return/resolve")
+async def resolve_deal_return(deal_id: str, data: ReturnResolveSubmit, current_user: dict = Depends(get_current_user)):
+    """After the returned product arrived the brand picks the outcome:
+    - replace: the shipment and receipt are archived and the deal goes back to "awaiting
+      shipment", so the brand ships a new product through the normal Ship product flow.
+    - refund: no money moves here. An admin dispute (damaged_wrong, desired outcome full
+      refund) is opened so a ruling with the usual admin caps refunds the held escrow."""
+    context, scope, card = await _return_context(deal_id, current_user, creator_side=False)
+    if data.outcome not in ("replace", "refund"):
+        raise HTTPException(status_code=400, detail="Choose replace or refund.")
+    if not card or card.get('status') != 'received':
+        raise HTTPException(status_code=409, detail="Confirm the returned product arrived before choosing what happens next.")
+    if card.get('resolution'):
+        raise HTTPException(status_code=409, detail="This return already has an outcome.")
+    campaign, creator_id = context['campaign'], context['creator']['id']
+    note = (data.message or "").strip()
+    open_dispute = await get_open_dispute(campaign['id'], creator_id)
+    if data.outcome == "replace":
+        if open_dispute:
+            raise HTTPException(status_code=409, detail="UGCad is already reviewing this deal. Wait for the ruling.")
+        shipment = await find_shipment(campaign['id'], creator_id) or {}
+        receipt = context.get('receipt') or {}
+        await db.shipment_history.insert_one({**shipment, "archived_at": now_iso(), "archive_reason": "replacement", "history_creator_id": creator_id, "history_campaign_id": campaign['id']})
+        if receipt:
+            await db.deal_receipts_history.insert_one({**receipt, "archived_at": now_iso(), "history_creator_id": creator_id, "history_campaign_id": campaign['id']})
+        await db.deal_receipts.delete_many({"$or": [{"_id": f"receipt:{campaign['id']}:{creator_id}"}, {"campaign_id": campaign['id'], "creator_id": creator_id}]})
+        # Keep the creator's confirmed address; everything about the old parcel goes.
+        fresh = {"id": str(uuid.uuid4()), "campaign_id": campaign['id'], "creator_id": creator_id,
+                 "business_id": campaign.get('business_id'), "delivery_address": shipment.get('delivery_address'),
+                 "awaiting_creator_address": not shipment.get('delivery_address'),
+                 "status": "awaiting_pickup_address", "created_at": now_iso(), "updated_at": now_iso(),
+                 "replacement_number": int(shipment.get('replacement_number') or 0) + 1}
+        fresh = {k: v for k, v in fresh.items() if v is not None}
+        await db.shipments.replace_one(await shipment_match_filter(campaign['id'], creator_id), fresh, upsert=True)
+        line = "Replacement agreed: the brand will ship a new product." + (f" Note: {note}" if note else "")
+        notify_to, notify_link, notify_title = creator_id, "/my-deals", "A replacement is on the way"
+    else:
+        dispute_id = await open_admin_dispute(campaign, current_user, "damaged_wrong",
+            f"Product returned and received by the brand. The brand asks for a full refund. {note}".strip(), creator_id=creator_id)
+        await db.disputes.update_one({"id": dispute_id}, {"$set": {"desired_outcome": "full_refund", "return_received": True}})
+        await db.deal_action_cards.update_one({"id": card['id']}, {"$set": {"dispute_id": dispute_id}})
+        line = "The brand asks for a refund. UGCad will review and decide." + (f" Note: {note}" if note else "")
+        notify_to, notify_link, notify_title = creator_id, "/my-deals", "Brand asked for a refund"
+    await db.deal_action_cards.update_many({**scope, "type": "damage_report", "status": "open"}, {"$set": {"status": "resolved", "resolved_at": now_iso()}})
+    await db.deal_action_cards.update_one({"id": card['id']}, {"$set": {"resolution": data.outcome, "resolved_at": now_iso()}})
+    await _return_step(context, current_user, "return_resolved", line, notify_to, notify_link, notify_title)
+    return {"message": "Return resolved", "outcome": data.outcome}
 
 
 # ---------------------------------------------------------------------------
