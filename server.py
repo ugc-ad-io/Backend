@@ -8573,7 +8573,7 @@ async def request_campaign_resume(campaign_id: str, current_user: dict = Depends
         {"id": campaign_id, "status": "paused", "resume_requested_at": {"$exists": False}},
         {"$set": {"resume_requested_at": now_iso(), "resume_requested_by": current_user["id"]}})
     if result.modified_count:
-        await notify_admins("Campaign resume requested", f"The brand requests resuming '{campaign.get('title') or 'Untitled campaign'}'.", link=f"/admin/campaigns/{campaign_id}")
+        await notify_admins("Campaign resume requested", f"The brand requests resuming '{campaign.get('title') or 'Untitled campaign'}'.", link=f"/dashboard/admin/all-campaigns?campaign={campaign_id}")
     return {"message": "Resume request sent to the team", "requested": True}
 
 

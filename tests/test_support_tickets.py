@@ -250,3 +250,9 @@ async def test_public_api_includes_authenticated_support_routes(desk):
         response = await client.post('/api/support/tickets', json={'subject': 'General help', 'message': 'Please help', 'request_id': 'public-api-request'})
         assert response.status_code == 200
         assert (await client.get('/api/support/tickets')).json()[0]['id'] == response.json()['ticket']['id']
+
+
+@pytest.mark.parametrize('link', ['/admin/campaigns/c1', '/dashboard/admin/all-campaigns?campaign=c1'])
+def test_resume_request_opens_that_campaign_in_all_campaigns(link):
+    notification = {'title': 'Campaign resume requested', 'link': link}
+    assert notification_destination(notification) == '/dashboard/admin/all-campaigns?campaign=c1'

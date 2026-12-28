@@ -48,6 +48,9 @@ def notification_destination(notification):
     link = notification.get('link') or ''
     if link.startswith('/admin/'):
         link = '/dashboard' + link
+    # Resume requests are acted on in All Campaigns, not the Briefs queue. Covers already-sent ones.
+    if notification.get('title') == 'Campaign resume requested' and link.startswith('/dashboard/admin/campaigns/'):
+        return '/dashboard/admin/all-campaigns?campaign=' + link.rsplit('/', 1)[1]
     # Old alerts sometimes pointed at campaign-detail routes that do not exist in admin.
     if link.startswith('/dashboard/admin/campaigns/') or link.startswith('/dashboard/admin/match'):
         return defaults.get(cap, '/dashboard/admin')
