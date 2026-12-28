@@ -2923,13 +2923,21 @@ def normalize_wallet_transaction(source: dict, default_type: str = "Wallet Recha
         "status": status,
     }
 
+WALLET_GST_PERCENT = 18
+
+
+def wallet_recharge_gst(amount: float) -> tuple[float, float]:
+    """(gst, total payable) for a top-up. GST is charged ON TOP: the wallet gets `amount`."""
+    gst = round(amount * WALLET_GST_PERCENT / 100, 2)
+    return gst, round(amount + gst, 2)
+
+
 async def issue_wallet_receipt(transaction: dict, reference: str, amount: float,
                                bonus_amount: float, credited_amount: float, now: str) -> None:
     """Save a payment receipt and email it to the brand.
 
-    A wallet recharge is PREPAID CREDIT, not a taxable supply, so this is a payment
-    receipt - NOT a GST tax invoice. (GST would apply to the platform commission on a
-    completed deal, which is invoiced separately.)
+    GST is charged on top of the top-up amount. This is still a payment receipt,
+    not a numbered GST tax invoice.
     """
     user = await db.users.find_one({"id": transaction.get("user_id")}, {"_id": 0}) or {}
 
@@ -2937,6 +2945,10 @@ async def issue_wallet_receipt(transaction: dict, reference: str, amount: float,
     year = now[:4]
     seq = await db.deal_receipts.count_documents({"kind": "wallet_recharge", "year": year}) + 1
     receipt_no = f"UGC-RCP-{year}-{seq:04d}"
+
+    # Orders created before GST was added carry no gst_amount.
+    gst_amount = to_float(transaction.get("gst_amount"))
+    total_paid = round(amount + gst_amount, 2)
 
     receipt = {
         "id": str(uuid.uuid4()),
@@ -2950,7 +2962,9 @@ async def issue_wallet_receipt(transaction: dict, reference: str, amount: float,
         "gateway": transaction.get("gateway"),
         "payment_id": reference,
         "order_id": transaction.get("gateway_order_id"),
-        "amount_paid": amount,
+        "amount_paid": total_paid,
+        "recharge_amount": amount,
+        "gst_amount": gst_amount,
         "bonus_amount": bonus_amount,
         "credited_amount": credited_amount,
         "currency": transaction.get("currency", "INR"),
@@ -2969,6 +2983,13 @@ async def issue_wallet_receipt(transaction: dict, reference: str, amount: float,
         f'<td align="right" style="padding:8px 0;color:#16a34a;font-weight:600;">+ {inr(bonus_amount)}</td></tr>'
     ) if bonus_amount > 0 else ""
 
+    gst_rows = (
+        f'<tr><td style="padding:8px 0;color:#4a4f74;">Top-up amount</td>'
+        f'<td align="right" style="padding:8px 0;color:#1f2340;">{inr(amount)}</td></tr>'
+        f'<tr><td style="padding:8px 0;color:#4a4f74;">GST ({WALLET_GST_PERCENT}%)</td>'
+        f'<td align="right" style="padding:8px 0;color:#1f2340;">{inr(gst_amount)}</td></tr>'
+    ) if gst_amount > 0 else ""
+
     content = f"""
       <h1 style="margin:0 0 6px;font-size:22px;color:#1f2340;">Payment receipt</h1>
       <p style="margin:0 0 18px;font-size:14px;color:#8a90a6;">{receipt_no} &nbsp;·&nbsp; {now[:10]}</p>
@@ -2977,8 +2998,9 @@ async def issue_wallet_receipt(transaction: dict, reference: str, amount: float,
         and your wallet has been credited.
       </p>
       <table width="100%" cellpadding="0" cellspacing="0" style="font-size:14px;border-top:1px solid #eceef5;">
+        {gst_rows}
         <tr><td style="padding:8px 0;color:#4a4f74;">Amount paid</td>
-            <td align="right" style="padding:8px 0;color:#1f2340;font-weight:600;">{inr(amount)}</td></tr>
+            <td align="right" style="padding:8px 0;color:#1f2340;font-weight:600;">{inr(total_paid)}</td></tr>
         {bonus_row}
         <tr><td style="padding:12px 0;border-top:1px solid #eceef5;color:#1f2340;font-weight:700;">Total credited to wallet</td>
             <td align="right" style="padding:12px 0;border-top:1px solid #eceef5;color:#1f2340;font-weight:800;">{inr(credited_amount)}</td></tr>
@@ -5345,6 +5367,7 @@ async def get_business_wallet(current_user: dict = Depends(get_approved_business
         "plan_name": plan_name,
         "recharge_bonus": wallet_bonus_progress(balance),
         "bonus_tiers": wallet_bonus_tiers(),
+        "gst_percent": WALLET_GST_PERCENT,
         "transactions": transactions,
     }
 
@@ -5370,13 +5393,15 @@ async def recharge_business_wallet(
     currency = "INR"
     bonus_amount = wallet_bonus_amount(data.amount)
     credited_amount = data.amount + bonus_amount
+    gst_amount, total_payable = wallet_recharge_gst(data.amount)
+    paise = int(round(total_payable * 100))
     created_at = now_iso()
 
     if gateway["gateway_name"] == "razorpay":
         try:
             client = razorpay.Client(auth=(gateway["key_id"], gateway["key_secret"]))
             gateway_order = client.order.create(data={
-                "amount": int(data.amount * 100),
+                "amount": paise,
                 "currency": currency,
                 "notes": {"purpose": "wallet_recharge", "user_id": current_user["id"]},
             })
@@ -5384,7 +5409,7 @@ async def recharge_business_wallet(
             if "Authentication failed" in str(razorpay_error) or "test" in gateway["key_id"].lower():
                 gateway_order = {
                     "id": f"order_wallet_test_{str(uuid.uuid4())[:8]}",
-                    "amount": int(data.amount * 100),
+                    "amount": paise,
                     "currency": currency,
                     "status": "created",
                 }
@@ -5399,6 +5424,8 @@ async def recharge_business_wallet(
         "gateway": gateway["gateway_name"],
         "gateway_order_id": order_id,
         "amount": data.amount,
+        "gst_amount": gst_amount,
+        "total_paid": total_payable,
         "bonus_amount": bonus_amount,
         "credited_amount": credited_amount,
         "currency": currency,
@@ -5418,7 +5445,10 @@ async def recharge_business_wallet(
         "success": True,
         "gateway": gateway["gateway_name"],
         "order_id": order_id,
-        "amount": data.amount,
+        "amount": total_payable,
+        "base_amount": data.amount,
+        "gst_amount": gst_amount,
+        "gst_percent": WALLET_GST_PERCENT,
         "bonus_amount": bonus_amount,
         "credited_amount": credited_amount,
         "currency": currency,
@@ -19756,6 +19786,9 @@ async def admin_list_deals(state: Optional[str] = None, current_user: dict = Dep
         brand = users.get(c.get("business_id")) or {}
         creator = users.get(c.get("selected_creator")) or {}
         rows.append({
+            "creator_id": c.get("selected_creator"), "business_id": c.get("business_id"),
+            "creator_amount": to_float(escrow.get("creator_payout") if escrow.get("creator_payout") is not None
+                                       else normalize_escrow(escrow, None)["net_payable"]) if escrow else 0.0,
             "id": cid, "deal_id": cid, "campaign_title": c.get("title"), "campaign": c.get("title"),
             "brand": person_display_name(brand, "Brand"), "creator": person_display_name(creator, "Creator"),
             "current_state": st["current_state"], "state": st["current_state"],
