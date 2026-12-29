@@ -15226,6 +15226,8 @@ async def enrich_admin_users(users):
             review["decided_by_name"] = review.get("decided_by_name") or reviewers[review["decided_by"]]
         if u.get("role") == "business":
             u["all_time_spend"] = round(spend.get(u["id"], 0), 2)
+        if u.get("role") == "creator":
+            u["activity_tag"] = creator_activity_tag(u) or "inactive"
     return users
 
 

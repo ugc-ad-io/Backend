@@ -46,3 +46,14 @@ async def test_creator_request_stamps_last_active_once_an_hour(monkeypatch):
 
     await server.get_current_user(request, creds("b1", "business"))
     assert "last_active_at" not in await database.users.find_one({"id": "b1"})        # brands untouched
+
+
+@pytest.mark.asyncio
+async def test_admin_user_list_tags_every_creator_including_inactive(monkeypatch):
+    monkeypatch.setattr(server, 'db', AsyncMongoMockClient()['admin_activity'])
+    rows = await server.enrich_admin_users([
+        {"id": "a", "role": "creator", "last_active_at": server.now_iso()},
+        {"id": "b", "role": "creator"},
+        {"id": "c", "role": "business"},
+    ])
+    assert [r.get("activity_tag") for r in rows] == ["super_active", "inactive", None]
