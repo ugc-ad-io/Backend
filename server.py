@@ -18,7 +18,7 @@ import logging
 import html
 from pathlib import Path
 from pydantic import BaseModel, Field, EmailStr, validator
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Literal
 import uuid
 from datetime import datetime, timezone, timedelta
 import bcrypt
@@ -599,6 +599,7 @@ class BroadcastNotification(BaseModel):
     target_roles: Optional[List[str]] = None  # If None, send to all users
     target_user_ids: Optional[List[str]] = None  # Specific user IDs
     link: Optional[str] = None
+    channel: Literal["notification", "email", "both"] = "notification"
 
 class BusinessSettingsProfileUpdate(BaseModel):
     brand_name: str
@@ -17762,37 +17763,54 @@ async def mark_all_read(current_user: dict = Depends(get_current_user)):
     )
     return {"message": "All notifications marked as read"}
 
+async def _send_broadcast_emails(users: list, title: str, message: str, link: Optional[str]):
+    # ponytail: one-by-one in-process send, lost on a restart; use a job queue if lists reach thousands.
+    subject_html = html.escape(title)
+    message_html = html.escape(message).replace("\n", "<br>")
+    failed = 0
+    for u in users:
+        document = _notification_email_html(subject_html, message_html, link, html.escape(first_name_of(u, fallback="")))
+        res = await send_email(u["email"], title, document, message)
+        if res.get("error") or res.get("skipped"):
+            failed += 1
+        await asyncio.sleep(0.6)  # Resend allows about 2 requests a second
+    logger.info(f"[email] broadcast '{title}': {len(users) - failed} sent, {failed} failed")
+
+
 @api_router.post("/admin/broadcast-notification")
-async def broadcast_notification(data: BroadcastNotification, current_user: dict = Depends(require_cap("user_management"))):
-    """Broadcast in-app notification to multiple users"""
+async def broadcast_notification(data: BroadcastNotification, background_tasks: BackgroundTasks, current_user: dict = Depends(require_cap("user_management"))):
+    """Send an admin message to many users as an in-app notification, an email, or both"""
     if current_user['role'] != UserRole.ADMIN:
         raise HTTPException(status_code=403, detail="Admin access required")
+    if data.channel != "notification" and not os.environ.get("RESEND_API_KEY"):
+        raise HTTPException(status_code=503, detail="Email is not set up on the server, so nothing was sent")
     
     # Determine target users
     target_users = []
+    fields = {"_id": 0, "id": 1, "nickname": 1, "full_name": 1, "email": 1}
     
     if data.target_user_ids:
         # Specific users
         target_users = await db.users.find(
             {"id": {"$in": data.target_user_ids}},
-            {"_id": 0, "id": 1, "nickname": 1}
-        ).to_list(1000)
+            fields
+        ).to_list(None)
     elif data.target_roles:
         # Users with specific roles
         target_users = await db.users.find(
             {"role": {"$in": data.target_roles}},
-            {"_id": 0, "id": 1, "nickname": 1}
-        ).to_list(1000)
+            fields
+        ).to_list(None)
     else:
         # All users
         target_users = await db.users.find(
             {},
-            {"_id": 0, "id": 1, "nickname": 1}
-        ).to_list(10000)
+            fields
+        ).to_list(None)
     
     # Create notifications for all target users
     notifications = []
-    for user in target_users:
+    for user in (target_users if data.channel != "email" else []):
         notification_doc = {
             "id": str(uuid.uuid4()),
             "user_id": user['id'],
@@ -17813,10 +17831,21 @@ async def broadcast_notification(data: BroadcastNotification, current_user: dict
     if notifications:
         await db.in_app_notifications.insert_many(notifications)
     
+    emails = [u for u in target_users if u.get("email")] if data.channel != "notification" else []
+    if emails:
+        background_tasks.add_task(_send_broadcast_emails, emails, data.title, data.message, data.link)
+
+    parts = []
+    if data.channel != "email":
+        parts.append(f"Notification sent to {len(notifications)} users")
+    if data.channel != "notification":
+        parts.append(f"email queued for {len(emails)} users")
     return {
-        "message": f"Notification sent to {len(notifications)} users",
-        "recipient_count": len(notifications)
+        "message": ", ".join(parts),
+        "recipient_count": len(target_users),
+        "email_count": len(emails),
     }
+
 
 class NotifTemplateUpdate(BaseModel):
     title: Optional[str] = None          # in-app title   ("" = back to default)
