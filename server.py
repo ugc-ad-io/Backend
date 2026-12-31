@@ -979,24 +979,17 @@ _NON_NAME_LOCALPARTS = {
 
 def _is_placeholder_nickname(handle: str) -> bool:
     """True if `handle` looks like generate_nickname() output - a name drawn at
-    random from PLACEHOLDER_FIRST_NAMES plus a 2-digit suffix. Such a nickname is
+    random from PLACEHOLDER_FIRST_NAMES (older accounts also carry a 2-digit suffix). Such a nickname is
     assigned by the server, not chosen by the user, so it must not be used to
     address them by name in email."""
-    m = re.fullmatch(r"([A-Za-z]+)(\d{2})", (handle or "").strip().lstrip("@"))
+    m = re.fullmatch(r"([A-Za-z]+)(\d{2})?", (handle or "").strip().lstrip("@"))
     return bool(m and m.group(1) in PLACEHOLDER_FIRST_NAMES)
 
 
 async def generate_nickname() -> str:
-    """A realistic placeholder NAME (not a handle) until the person sets their own."""
-    max_attempts = 50
-    for _ in range(max_attempts):
-        nickname = f"{random.choice(PLACEHOLDER_FIRST_NAMES)}{random.randint(10, 99)}"
-        existing = await db.users.find_one({"nickname": {"$in": [nickname, f"@{nickname}"]}})
-        if not existing:
-            return nickname
-
-    # Fallback: use UUID if all attempts fail
-    return f"User{str(uuid.uuid4())[:8]}"
+    """A realistic placeholder first name until the person sets their own. Names may repeat:
+    accounts are told apart by email and creator code, never by nickname."""
+    return random.choice(PLACEHOLDER_FIRST_NAMES)
 
 async def generate_creator_code() -> str:
     """Generate a permanent, unique public creator code (e.g. CR-7F3A2B).
